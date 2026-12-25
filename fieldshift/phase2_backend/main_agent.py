@@ -137,6 +137,160 @@ def _get_global_disaster_feeds() -> dict[str, Any]:
 class MainSupervisorAgent:
     """Supervises pipeline errors/anomalies and alerts ONLY on verified HIGH-severity active disasters."""
 
+    def __init__(self) -> None:
+        self.expected_steps: tuple[str, ...] = (
+            "trigger",
+            "nasa_power",
+            "live_weather",
+            "dem_terrain",
+            "soilgrids",
+            "sentinel2",
+            "db_persist",
+            "agent2_predict",
+            "agent3_rotate",
+            "agent4_ollama",
+        )
+
+    def create_step_ledger(self, parcel: dict[str, Any]) -> dict[str, Any]:
+        """Create a thread-safe per-run ledger tracking every step's report to Main Agent."""
+        return {
+            "lock": threading.Lock(),
+            "zone_id": parcel.get("farmer_id"),
+            "reports": [],
+            "reported_ids": set(),
+            "step_anomalies": [],
+        }
+
+    @staticmethod
+    def _inspect_step_payload(
+        node_id: str,
+        status: str,
+        output: dict[str, Any] | None,
+    ) -> list[str]:
+        """Validate an individual node/agent payload as soon as it reports completion."""
+        findings: list[str] = []
+        payload = output or {}
+
+        if status == "error":
+            findings.append(f"Step '{node_id}' reported error: {payload.get('error', 'execution failed')}.")
+            return findings
+
+        if node_id == "nasa_power":
+            recs = payload.get("records") or []
+            if not recs:
+                findings.append("NASA POWER returned 0 valid records.")
+            elif len(recs) >= 2:
+                temps = [float(r["temp_mean_C"]) for r in recs if r.get("temp_mean_C") is not None]
+                for prev_t, cur_t in zip(temps, temps[1:]):
+                    if abs(cur_t - prev_t) > 12.0:
+                        findings.append(
+                            f"Abrupt >12°C daily mean temperature jump ({prev_t}°C -> {cur_t}°C)."
+                        )
+                        break
+
+        elif node_id == "live_weather":
+            if not (payload.get("records") or []):
+                findings.append("Open-Meteo returned 0 14-day forecast records.")
+
+        elif node_id == "dem_terrain":
+            if not payload.get("elevation_grid"):
+                findings.append("Copernicus DEM returned empty elevation grid.")
+
+        elif node_id == "sentinel2":
+            valid_pct = float(payload.get("parcel_valid_pixel_pct") or 100.0)
+            mean_ndvi = (payload.get("summary") or {}).get("mean_ndvi")
+            if status == "ok" or status == "success":
+                if valid_pct < 50.0:
+                    findings.append(f"Low cloud-free Sentinel-2 coverage ({valid_pct}% valid pixels).")
+                if mean_ndvi is not None and not (-0.2 <= float(mean_ndvi) <= 0.95):
+                    findings.append(f"Out-of-bounds Sentinel-2 mean NDVI ({mean_ndvi}).")
+
+        elif node_id == "soilgrids":
+            surf = payload.get("surface_0_5cm") or {}
+            if surf:
+                ph = surf.get("ph")
+                if ph is not None and not (4.5 <= float(ph) <= 9.5):
+                    findings.append(f"Unusual topsoil pH detected ({ph}) — verify reclamation.")
+                soc = surf.get("soil_organic_carbon_g_kg")
+                if soc is not None and float(soc) < 6.0:
+                    findings.append(f"Critically depleted Soil Organic Carbon ({soc} g/kg).")
+
+        elif node_id == "db_persist":
+            if int(payload.get("total_parcel_telemetry_rows") or 0) <= 0:
+                findings.append("DB persist step recorded 0 total telemetry rows.")
+
+        elif node_id == "agent2_predict":
+            conf = (payload.get("stress_diagnosis") or {}).get("confidence_pct", 100.0)
+            if float(conf) < 55.0:
+                findings.append(f"RF classifier confidence low ({conf}%) — verify field locally.")
+
+        elif node_id == "agent3_rotate":
+            if len(payload.get("ranked_4_rotations") or []) < 4:
+                findings.append("Rotation Engine returned fewer than 4 strategies.")
+
+        elif node_id == "agent4_ollama":
+            adv = payload.get("advisory") or {}
+            if status == "degraded":
+                findings.append(
+                    f"AI Agent 3 ran deterministic fallback ({payload.get('error', 'LLM unavailable')})."
+                )
+            elif not adv.get("area_summary"):
+                findings.append("AI Agent 3 response omitted 'area_summary'.")
+
+        return findings
+
+    def record_step_report(
+        self,
+        ledger: dict[str, Any],
+        node_id: str,
+        status: str,
+        latency_ms: float | None,
+        summary: str,
+        output: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Accept a step report from an agent/fetcher/DB node and audit it immediately."""
+        step_anomalies = self._inspect_step_payload(node_id, status, output)
+        reported_utc = datetime.now(timezone.utc).isoformat()
+
+        with ledger["lock"]:
+            entry = {
+                "step_index": len(ledger["reports"]) + 1,
+                "node_id": node_id,
+                "status": status,
+                "latency_ms": latency_ms,
+                "summary": summary,
+                "anomalies": step_anomalies,
+                "reported_utc": reported_utc,
+            }
+            ledger["reports"].append(entry)
+            ledger["reported_ids"].add(node_id)
+            for item in step_anomalies:
+                if item not in ledger["step_anomalies"]:
+                    ledger["step_anomalies"].append(item)
+
+            done_count = len(ledger["reported_ids"] & set(self.expected_steps))
+            total_expected = len(self.expected_steps)
+            anomaly_count = len(ledger["step_anomalies"])
+            reports_snapshot = [dict(r) for r in ledger["reports"]]
+
+        live_summary = (
+            f"Reported {done_count}/{total_expected} steps | "
+            f"Last: {node_id} ({status}) | Anomalies: {anomaly_count}"
+        )
+        return {
+            "entry": entry,
+            "live_summary": live_summary,
+            "live_snapshot": {
+                "agent": "Main Agent — Live Step Supervisor",
+                "status": "ok",
+                "reported_steps_count": done_count,
+                "expected_steps_count": total_expected,
+                "latest_report": entry,
+                "step_reports": reports_snapshot,
+                "anomalies": list(ledger["step_anomalies"]),
+            },
+        }
+
     def scan_nearby_disasters(
         self,
         lat: float,
@@ -299,58 +453,71 @@ class MainSupervisorAgent:
         hazard_report: dict[str, Any],
         prediction_res: dict[str, Any] | None,
         rotation_res: dict[str, Any] | None,
+        db_res: dict[str, Any] | None = None,
+        ai_res: dict[str, Any] | None = None,
+        step_ledger: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Inspect every stage for API errors, sensor anomalies, and verified high hazards."""
+        """Inspect every stage (including live per-step reports), sensor anomalies, and verified high hazards."""
         t0 = time.perf_counter()
         anomalies: list[str] = []
         error_nodes = [nid for nid, st in node_statuses.items() if st == "error"]
 
+        def _add_unique(items: list[str]) -> None:
+            for item in items:
+                if item not in anomalies:
+                    anomalies.append(item)
+
+        step_reports: list[dict[str, Any]] = []
+        reported_ids: set[str] = set()
+        if step_ledger is not None:
+            with step_ledger["lock"]:
+                step_reports = [dict(r) for r in step_ledger["reports"]]
+                reported_ids = set(step_ledger["reported_ids"])
+                _add_unique(list(step_ledger["step_anomalies"]))
+
         if error_nodes:
-            anomalies.append(f"Fetcher/Agent error(s) after bounded retries: {', '.join(error_nodes)}")
+            _add_unique([f"Fetcher/Agent error(s) after bounded retries: {', '.join(error_nodes)}"])
 
         nasa = node_outputs.get("nasa_power") or {}
-        nasa_recs = nasa.get("records") or []
-        if not nasa_recs and "nasa_power" not in error_nodes:
-            anomalies.append("NASA POWER returned 0 valid records.")
-        elif len(nasa_recs) >= 2:
-            temps = [float(r["temp_mean_C"]) for r in nasa_recs if r.get("temp_mean_C") is not None]
-            for prev_t, cur_t in zip(temps, temps[1:]):
-                if abs(cur_t - prev_t) > 12.0:
-                    anomalies.append(f"Abrupt >12°C daily mean temperature jump ({prev_t}°C -> {cur_t}°C).")
-                    break
+        if "nasa_power" not in error_nodes:
+            _add_unique(self._inspect_step_payload("nasa_power", node_statuses.get("nasa_power", "ok"), nasa))
 
         s2 = node_outputs.get("sentinel2") or {}
-        s2_sum = s2.get("summary") or {}
-        valid_pct = float(s2.get("parcel_valid_pixel_pct") or 100.0)
-        mean_ndvi = s2_sum.get("mean_ndvi")
-        if s2 and s2.get("status") == "ok":
-            if valid_pct < 50.0:
-                anomalies.append(f"Low cloud-free Sentinel-2 coverage ({valid_pct}% valid pixels).")
-            if mean_ndvi is not None and not (-0.2 <= float(mean_ndvi) <= 0.95):
-                anomalies.append(f"Out-of-bounds Sentinel-2 mean NDVI ({mean_ndvi}).")
+        if s2:
+            _add_unique(self._inspect_step_payload("sentinel2", s2.get("status", "ok"), s2))
 
         soil = node_outputs.get("soilgrids") or {}
-        surf = soil.get("surface_0_5cm") or {}
-        if surf:
-            ph = surf.get("ph")
-            if ph is not None and not (4.5 <= float(ph) <= 9.5):
-                anomalies.append(f"Unusual topsoil pH detected ({ph}) — verify reclamation.")
-            soc = surf.get("soil_organic_carbon_g_kg")
-            if soc is not None and float(soc) < 6.0:
-                anomalies.append(f"Critically depleted Soil Organic Carbon ({soc} g/kg).")
+        if soil:
+            _add_unique(self._inspect_step_payload("soilgrids", soil.get("status", "ok"), soil))
+
+        dem = node_outputs.get("dem_terrain") or {}
+        if dem:
+            _add_unique(self._inspect_step_payload("dem_terrain", dem.get("status", "ok"), dem))
+
+        if db_res:
+            _add_unique(self._inspect_step_payload("db_persist", db_res.get("status", "ok"), db_res))
 
         if prediction_res:
-            conf = (prediction_res.get("stress_diagnosis") or {}).get("confidence_pct", 100.0)
-            if float(conf) < 55.0:
-                anomalies.append(f"RF classifier confidence low ({conf}%) — verify field locally.")
+            _add_unique(self._inspect_step_payload("agent2_predict", prediction_res.get("status", "ok"), prediction_res))
+
+        if rotation_res:
+            _add_unique(self._inspect_step_payload("agent3_rotate", rotation_res.get("status", "ok"), rotation_res))
+
+        if ai_res:
+            _add_unique(self._inspect_step_payload("agent4_ollama", ai_res.get("status", "ok"), ai_res))
 
         if hazard_report.get("show_hazard_banner") and hazard_report.get("active_disaster_alerts"):
             top_ev = hazard_report["active_disaster_alerts"][0]
-            anomalies.append(
+            _add_unique([
                 f"HIGH SEVERITY HAZARD ({top_ev['provider']}): {top_ev['title']} at {top_ev['distance_km']} km — {top_ev['advice']}"
-            )
+            ])
         if hazard_report.get("feed_errors"):
-            anomalies.extend(hazard_report["feed_errors"])
+            _add_unique(list(hazard_report["feed_errors"]))
+
+        if step_ledger is not None:
+            missing_reports = [sid for sid in self.expected_steps if sid not in reported_ids]
+            if missing_reports:
+                _add_unique([f"Unreported pipeline step(s): {', '.join(missing_reports)}"])
 
         if error_nodes:
             overall = "ERROR_PARTIAL"
@@ -359,6 +526,7 @@ class MainSupervisorAgent:
         else:
             overall = "VERIFIED"
 
+        reported_expected_count = len(reported_ids & set(self.expected_steps))
         return {
             "agent": "Main Agent — Supervisor & Verified Hazard Radar",
             "status": "error" if error_nodes else ("degraded" if hazard_report.get("feed_errors") else "ok"),
@@ -369,4 +537,8 @@ class MainSupervisorAgent:
             "anomalies": anomalies,
             "nearby_hazards": hazard_report,
             "rotation_priority_selected": (rotation_res or {}).get("priority_used"),
+            "expected_steps_count": len(self.expected_steps),
+            "reported_steps_count": reported_expected_count,
+            "all_steps_reported": reported_expected_count == len(self.expected_steps),
+            "step_reports": step_reports,
         }

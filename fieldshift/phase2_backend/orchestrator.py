@@ -111,6 +111,7 @@ class MultiAgentOrchestrator:
         node_lock = threading.Lock()
         node_results: dict[str, dict[str, Any]] = {}
         node_statuses: dict[str, str] = {}
+        step_ledger = self.supervisor.create_step_ledger(parcel)
 
         def emit(node_id: str, status: str, detail: dict[str, Any]) -> None:
             with node_lock:
@@ -120,27 +121,51 @@ class MultiAgentOrchestrator:
             if on_node_update:
                 on_node_update(node_id, status, snapshot)
 
-        # 1. Start Trigger
+        def report_to_main(
+            node_id: str,
+            status: str,
+            latency_ms: float | None,
+            summary: str,
+            output: dict[str, Any] | None,
+        ) -> None:
+            rep = self.supervisor.record_step_report(
+                ledger=step_ledger,
+                node_id=node_id,
+                status=status,
+                latency_ms=latency_ms,
+                summary=summary,
+                output=output,
+            )
+            emit(
+                "main_agent",
+                "running",
+                {
+                    "summary": rep["live_summary"],
+                    "output": rep["live_snapshot"],
+                },
+            )
+
+        # 1. Start Trigger (reports immediately to Main Agent)
+        trigger_summary = f"{trigger_type.upper()} | {area_name}, {city_name}"
+        trigger_output = {
+            "zone_id": farmer_id,
+            "area": area_name,
+            "city": city_name,
+            "bbox": bbox,
+            "soil_texture": parcel.get("soil_texture"),
+            "current_rotation": parcel.get("current_rotation"),
+            "trigger_type": trigger_type,
+        }
         emit(
             "trigger",
             "success",
             {
                 "latency_ms": 1.0,
-                "summary": f"{trigger_type.upper()} | {area_name}, {city_name}",
-                "output": {
-                    "zone_id": farmer_id,
-                    "area": area_name,
-                    "city": city_name,
-                    "bbox": bbox,
-                    "soil_texture": parcel.get("soil_texture"),
-                    "current_rotation": parcel.get("current_rotation"),
-                    "trigger_type": trigger_type,
-                },
+                "summary": trigger_summary,
+                "output": trigger_output,
             },
         )
-
-        # Activate Main Agent watch concurrently while Agent 1 runs its 5 essential URL fetchers
-        emit("main_agent", "running", {"summary": "Supervising Agent 1 & scanning nearby disasters..."})
+        report_to_main("trigger", "success", 1.0, trigger_summary, trigger_output)
 
         tasks = {
             "nasa_power": (
@@ -189,7 +214,7 @@ class MultiAgentOrchestrator:
         with ThreadPoolExecutor(max_workers=6) as pool:
             hazard_fut = pool.submit(_get_global_disaster_feeds)
             future_map = {
-                pool.submit(self._exec, nid, emit, fn, summ): nid
+                pool.submit(self._exec, nid, emit, fn, summ, report_to_main): nid
                 for nid, (fn, summ) in tasks.items()
             }
             for fut in as_completed(future_map):
@@ -209,6 +234,7 @@ class MultiAgentOrchestrator:
             emit,
             lambda: self._persist_to_db(parcel, nasa_res, live_res, dem_res, soil_res, s2_res),
             lambda r: f"Delta +{r['telemetry_upserted']} rows | DB: {r['total_parcel_telemetry_rows']}d",
+            report_to_main,
         )
 
         # 3. Main Agent Hazard Radar (uses pre-warmed GDACS/EONET cache + 14d weather cross-check)
@@ -220,6 +246,7 @@ class MultiAgentOrchestrator:
             emit,
             lambda: self.predictor.analyze(parcel, nasa_res, live_res, dem_res, s2_res),
             lambda r: f"{(r.get('stress_diagnosis') or {}).get('predicted_driver')} ({(r.get('stress_diagnosis') or {}).get('confidence_pct')}%)",
+            report_to_main,
         )
 
         # 5. Rotation Engine Tool
@@ -228,6 +255,7 @@ class MultiAgentOrchestrator:
             emit,
             lambda: self.rotator.recommend(parcel, soil_res, pred_res, priority=priority),
             lambda r: f"{(r.get('farmer_verdict') or {}).get('suitability_status')} | Priority: {r.get('priority_used')}",
+            report_to_main,
         )
         effective_priority = (rot_res or {}).get("priority_used", priority or "save_water")
 
@@ -239,9 +267,10 @@ class MultiAgentOrchestrator:
                 parcel, s2_res, soil_res, pred_res or {}, rot_res or {}, hazard_report
             ),
             lambda r: f"{r.get('model')} | Hazards: {hazard_report.get('alert_level', 'CLEAR')}",
+            report_to_main,
         )
 
-        # 7. Main Agent Final Integrity Audit across Agent 1, DB, Agent 2, and Agent 3
+        # 7. Main Agent Final Integrity Audit across all step reports (Agent 1, DB, Agent 2, Agent 3)
         main_audit = self._exec(
             "main_agent",
             emit,
@@ -252,8 +281,11 @@ class MultiAgentOrchestrator:
                 hazard_report=hazard_report,
                 prediction_res=pred_res,
                 rotation_res=rot_res,
+                db_res=db_res,
+                ai_res=ai_res,
+                step_ledger=step_ledger,
             ),
-            lambda r: f"{r['overall_integrity']} | Hazards: {(r.get('nearby_hazards') or {}).get('alert_level')} | Anomalies: {r['anomaly_count']}",
+            lambda r: f"{r['overall_integrity']} | Steps: {r.get('reported_steps_count', 0)}/{r.get('expected_steps_count', 10)} | Hazards: {(r.get('nearby_hazards') or {}).get('alert_level')}",
         )
 
         total_ms = round((time.perf_counter() - t_total) * 1000, 1)
@@ -300,6 +332,7 @@ class MultiAgentOrchestrator:
         emit: Callable[[str, str, dict[str, Any]], None],
         fn: Callable[[], dict[str, Any]],
         summarizer: Callable[[dict[str, Any]], str],
+        on_report: Callable[[str, str, float | None, str, dict[str, Any] | None], None] | None = None,
     ) -> dict[str, Any] | None:
         emit(node_id, "running", {"summary": "Executing..."})
         try:
@@ -311,26 +344,33 @@ class MultiAgentOrchestrator:
                 status = "success"
             else:
                 status = "degraded"
+            summary_txt = summarizer(res)
+            latency_ms = res.get("latency_ms")
             emit(
                 node_id,
                 status,
                 {
-                    "latency_ms": res.get("latency_ms"),
-                    "summary": summarizer(res),
+                    "latency_ms": latency_ms,
+                    "summary": summary_txt,
                     "output": res,
                 },
             )
+            if on_report:
+                on_report(node_id, status, latency_ms, summary_txt, res)
             return res
         except Exception as exc:
+            err_payload = {"status": "error", "error": type(exc).__name__}
             emit(
                 node_id,
                 "error",
                 {
                     "latency_ms": 0.0,
                     "summary": "Node execution failed",
-                    "output": {"status": "error", "error": type(exc).__name__},
+                    "output": err_payload,
                 },
             )
+            if on_report:
+                on_report(node_id, "error", 0.0, "Node execution failed", err_payload)
             return None
 
     def _persist_to_db(

@@ -263,3 +263,128 @@ def test_persisted_forecast_retains_et0_and_gusts():
     assert live["status"] == "ok"
     assert any(r.get("et0_fao_mm") is not None for r in live["records"])
     assert any(r.get("wind_gusts_kmh") is not None for r in live["records"])
+
+
+def test_every_step_reports_to_main_agent(monkeypatch):
+    import phase2_backend.main_agent as ma
+    import phase2_backend.orchestrator as orch_mod
+    from phase2_backend.orchestrator import MultiAgentOrchestrator
+
+    orch = MultiAgentOrchestrator()
+
+    monkeypatch.setattr(
+        ma,
+        "_get_global_disaster_feeds",
+        lambda: {
+            "cached": True,
+            "errors": [],
+            "feeds_checked": ["GDACS Active Alerts"],
+            "eonet_events": [],
+            "gdacs_features": [],
+        },
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "check_and_sync_nasa_power",
+        lambda fid, lat, lon: {
+            "status": "ok",
+            "sync_action": "db_match_skip",
+            "latency_ms": 1.0,
+            "records": [
+                {"date": "2026-12-01", "temp_max_C": 22.0, "temp_min_C": 10.0, "temp_mean_C": 16.0, "rainfall_mm": 0.0, "rootzone_wetness": 0.45, "solar_irradiance_MJ": 14.0, "vpd_kpa": 0.8, "gdd_base5": 11.0},
+                {"date": "2026-12-02", "temp_max_C": 23.0, "temp_min_C": 11.0, "temp_mean_C": 17.0, "rainfall_mm": 0.0, "rootzone_wetness": 0.46, "solar_irradiance_MJ": 14.2, "vpd_kpa": 0.8, "gdd_base5": 12.0},
+            ] * 8,
+            "record_count": 16,
+        },
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "check_and_sync_live_weather",
+        lambda fid, lat, lon: {
+            "status": "ok",
+            "sync_action": "db_match_skip",
+            "latency_ms": 1.0,
+            "record_count": 14,
+            "storm_gust_days": 0,
+            "records": [
+                {"date": "2026-12-03", "temp_max_C": 22.0, "temp_min_C": 10.0, "temp_mean_C": 16.0, "rainfall_mm": 0.0, "et0_fao_mm": 2.0, "wind_gusts_kmh": 15.0, "solar_irradiance_MJ": 14.0}
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "check_and_sync_dem",
+        lambda fid, bbox: {
+            "status": "ok",
+            "sync_action": "db_match_skip",
+            "latency_ms": 1.0,
+            "min_elevation_m": 220.0,
+            "max_elevation_m": 230.0,
+            "relief_drop_m": 10.0,
+            "mean_slope_deg": 0.8,
+            "elevation_grid": [[225.0, 226.0], [224.0, 225.0]],
+        },
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "check_and_sync_soil",
+        lambda fid, lat, lon, tex: {
+            "status": "ok",
+            "source": "ISRIC SoilGrids (Cached)",
+            "sync_action": "db_match_skip",
+            "latency_ms": 1.0,
+            "surface_0_5cm": {"ph": 7.2, "soil_organic_carbon_g_kg": 14.0, "sand_pct": 35.0},
+        },
+    )
+    monkeypatch.setattr(
+        orch_mod,
+        "check_and_sync_sentinel2",
+        lambda fid, bbox: {
+            "status": "ok",
+            "sync_action": "db_match_no_new_pass",
+            "latency_ms": 1.0,
+            "grid_shape": [4, 4],
+            "parcel_valid_pixel_pct": 95.0,
+            "summary": {"mean_ndvi": 0.55, "mean_bsi": 0.02, "mean_ndwi": 0.05},
+            "grids": {
+                "ndvi": [[0.55] * 4] * 4,
+                "bsi": [[0.02] * 4] * 4,
+                "ndwi": [[0.05] * 4] * 4,
+            },
+        },
+    )
+    monkeypatch.setattr(orch, "_persist_to_db", lambda *args, **kwargs: {"status": "ok", "telemetry_upserted": 0, "total_parcel_telemetry_rows": 30})
+    monkeypatch.setattr(orch, "_log_workflow_run", lambda **kwargs: 999)
+    monkeypatch.setattr(
+        orch.advisor,
+        "synthesize",
+        lambda *args, **kwargs: {
+            "status": "ok",
+            "model": "test-llm",
+            "latency_ms": 1.0,
+            "advisory": {"area_summary": "Field conditions steady."},
+        },
+    )
+
+    events: list[tuple[str, str, dict]] = []
+    res = orch.run_workflow(
+        "FRM_MRT_DAURALA_01",
+        priority="save_water",
+        trigger_type="test",
+        on_node_update=lambda nid, st, snap: events.append((nid, st, snap)),
+    )
+
+    main_audit = res["main_audit"]
+    assert main_audit["all_steps_reported"] is True
+    assert main_audit["reported_steps_count"] == 10
+    assert main_audit["expected_steps_count"] == 10
+    reported_ids = [r["node_id"] for r in main_audit["step_reports"]]
+    assert set(reported_ids) == set(orch.supervisor.expected_steps)
+
+    # Confirm Main Agent received live progressive step updates before the final audit
+    main_running_counts = [
+        snap["output"]["reported_steps_count"]
+        for nid, st, snap in events
+        if nid == "main_agent" and st == "running" and isinstance(snap.get("output"), dict)
+    ]
+    assert main_running_counts == list(range(1, 11))
