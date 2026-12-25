@@ -38,7 +38,7 @@
       display: grid; place-items: center;
     }
     #workflow {
-      position: relative; width: 1340px; height: 645px; flex-shrink: 0;
+      position: relative; width: 1470px; height: 645px; flex-shrink: 0;
     }
     svg#wires {
       position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1;
@@ -478,8 +478,22 @@
         </div>
       </div>
 
-      <!-- 6. Output -->
-      <div class="n8n-node" data-id="respond" data-inspect="agent4_ollama" style="left: 1205px; top: 205px;">
+      <!-- 6. Kafka (Auditing & Logging after AI Agent 3, before Output) -->
+      <div class="n8n-node" data-id="kafka" style="left: 1185px; top: 205px;">
+        <div class="box shape-square">
+          <span class="port-in"></span>
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#c084fc" stroke-width="1.8"><circle cx="12" cy="5" r="2.2"/><circle cx="6.5" cy="17.5" r="2.2"/><circle cx="17.5" cy="17.5" r="2.2"/><circle cx="12" cy="12" r="2.4"/><path d="M12 7.2v2.4M10.1 13.7l-2.4 2.1M13.9 13.7l2.4 2.1"/></svg>
+          <span class="port-out"></span>
+          <span class="badge-dot"></span>
+        </div>
+        <div class="lbl-wrap">
+          <div class="lbl-title">Kafka</div>
+          <div class="lbl-sub" id="sub-kafka">Auditing &amp; Logging</div>
+        </div>
+      </div>
+
+      <!-- 7. Output -->
+      <div class="n8n-node" data-id="respond" data-inspect="agent4_ollama" style="left: 1330px; top: 205px;">
         <div class="box shape-square">
           <span class="port-in"></span>
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="1.8"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
@@ -564,7 +578,8 @@
       ["agent1_hub", "db_persist", "5 URLs"],
       ["db_persist", "agent2_predict", "DB -> ML"],
       ["agent2_predict", "agent4_ollama", "Diagnosis"],
-      ["agent4_ollama", "respond", "Action Plan"]
+      ["agent4_ollama", "kafka", "Audit Event"],
+      ["kafka", "respond", "Logged"]
     ];
 
     const SUB_EDGES = [
@@ -683,7 +698,7 @@
         sub_quad: (state.nodes.agent2_predict || {}).status,
         sub_ollama: (state.nodes.agent4_ollama || {}).status,
         sub_parser: (state.nodes.main_agent || {}).status,
-        respond: (state.nodes.agent4_ollama || {}).status
+        respond: (state.nodes.kafka || state.nodes.agent4_ollama || {}).status
       };
       return map[id] || "idle";
     }
@@ -972,6 +987,15 @@
           <p><strong>Quadrant Action:</strong> ${esc(a.quadrant_action || "")}</p>
           <p><strong>Rotation Plan:</strong> ${esc(a.rotation_rationale || "")}</p>
           ${chk.length ? `<p><strong>Immediate Checklist:</strong></p><ul>${chk.map(c => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
+        </div>`;
+      } else if (apiId === "kafka" && out) {
+        dVisual.style.display = "block";
+        const logs = Array.isArray(out.audit_logs) ? out.audit_logs.join(", ") : "";
+        dVisual.innerHTML = `<div class="ai-text">
+          <p><strong>Role:</strong> ${esc(out.role || "Auditing & Logging")}</p>
+          <p><strong>Mode:</strong> ${esc(out.mode || nd.status)} &bull; <strong>Topic:</strong> ${esc(out.topic || "fieldshift.workflow.completed.v1")}</p>
+          ${out.run_id ? `<p><strong>Run ID:</strong> #${esc(out.run_id)}${out.published_runs != null ? ` &bull; <strong>Published:</strong> ${esc(out.published_runs)}` : ""}</p>` : ""}
+          ${logs ? `<p><strong>Rotating Logs:</strong> ${esc(logs)}</p>` : (out.note ? `<p style="color:#a1a1aa">${esc(out.note)}</p>` : "")}
         </div>`;
       }
 

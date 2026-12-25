@@ -622,6 +622,7 @@ export function localizeWorkflowNodeMeta(
     agent2_predict: 'एजेंट 2 · तनाव विश्लेषण (ML)',
     agent3_rotation: 'एजेंट 3 · फसल चक्र इंजन',
     agent4_ollama: 'AI एजेंट · सलाहकार (Ollama)',
+    kafka: 'Kafka · ऑडिट और लॉगिंग',
     main_agent: 'मुख्य पर्यवेक्षक व खतरा जांच',
   };
   const statusMap: Record<string, string> = {

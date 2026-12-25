@@ -54,16 +54,16 @@
 ```text
                              ┌──────────────────────────────────────────────┐
                              │                 Main Agent                   │
-                             │ (Pipeline Audit • Anomalies • High-Severity  │
-                             │  GDACS/EONET Cyclones & 14d Storm Radar)     │
+                             │ (Step-by-Step Reports • Anomalies • High     │
+                             │  Severity GDACS/EONET & 14d Storm Radar)     │
                              └──────┬───────────────┬───────────────┬───────┘
                                     │               │               │
-┌───────┐     ┌─────────────┐  new  ▼    ┌──────┐   ▼    ┌──────────▼─┐     ┌───────────▼──────────┐     ┌────────┐
-│ Start │ ──► │ AI Agent 1  │ ◄────────► │  DB  │ ─────► │ AI Agent 2 │ ──► │      AI Agent 3      │ ──► │ Output │
-└───────┘     │ 5 Essential │  delta     │Zone 1│        │Refining +  │     │ Rotation + Climate + │     │ Brief  │
-              │URL Fetchers │  only      │SQLite│        │RF/DT Model │     │ Disasters (Gemini /  │     └────────┘
-              └──────┬──────┘            └──────┘        └────────────┘     │  Ollama / Fallback)  │
-                     │                                                      └──────────────────────┘
+┌───────┐     ┌─────────────┐  new  ▼    ┌──────┐   ▼    ┌──────────▼─┐     ┌───────────▼──────────┐     ┌────────────────────┐     ┌────────┐
+│ Start │ ──► │ AI Agent 1  │ ◄────────► │  DB  │ ─────► │ AI Agent 2 │ ──► │      AI Agent 3      │ ──► │       Kafka        │ ──► │ Output │
+└───────┘     │ 5 Essential │  delta     │Zone 1│        │Refining +  │     │ Rotation + Climate + │     │ Auditing & Logging │     └────────┘
+              │URL Fetchers │  only      │SQLite│        │RF/DT Model │     │ Disasters (Gemini /  │     │ (Completed Events  │
+              └──────┬──────┘            └──────┘        └────────────┘     │  Ollama / Fallback)  │     │  & Rotating Logs)  │
+                     │                                                      └──────────────────────┘     └────────────────────┘
        ┌─────────────┼─────────────┬─────────────┬─────────────┐
        ▼             ▼             ▼             ▼             ▼
   NASA POWER    Open-Meteo   Copernicus DEM  ISRIC Soil    Sentinel-2 10m
@@ -74,8 +74,9 @@
 ### Multi-Agent Backend Pipeline (`fieldshift/`)
 1. **AI Agent 1 (`phase1_ingest/` & `phase2_backend/delta_sync.py`)** — Concurrently synchronizes NASA POWER daily agroclimatology/MERRA-2 soil moisture, Open-Meteo 14-day forecasts & storm gusts, Copernicus 30m DEM elevation grids, ISRIC SoilGrids 250m profiles, Esri World Imagery aerial tiles (with thread-safe locking & atomic disk writes), and Sentinel-2 L2A 10m COGs warped pixel-for-pixel into `EPSG:3857` with cloud masking (`SCL`), caching verified grids in SQLite (`WAL`).
 2. **AI Agent 2 (`phase2_backend/prediction_agent.py`)** — Bridges CERES solar lag with Open-Meteo irradiance, evaluates SHA-256-verified **Random Forest** and **Decision Tree** stress models, computes 5-year climate anomalies, and performs **NW / NE / SW / SE** quadrant diagnostics.
-3. **Main Supervisor Agent (`phase2_backend/main_agent.py`)** — Audits pipeline outputs for missing feeds/anomalies and cross-verifies active (`<=72h`) high-severity hazards across **GDACS**, **NASA EONET v3**, and local 14-day storm data.
+3. **Main Supervisor Agent (`phase2_backend/main_agent.py`)** — Receives live step-by-step completion/error reports from every node, cross-verifies active (`<=72h`) high-severity hazards across **GDACS**, **NASA EONET v3**, and local 14-day storm data, and compiles the integrity verdict.
 4. **AI Agent 3 (`phase2_backend/rotation_engine.py`, `ollama_advisor.py`)** — Ranks 4 Zone 1 crop rotations against empirical water/nitrogen/pest/cash-income tradeoffs and synthesizes farmer checklists via **Google Gemini** (`GEMINI_API_KEY`), local **Ollama** (`gemma3:4b`), or deterministic fallback.
+5. **Kafka (`phase2_backend/kafka_lab.py`, `kafka_worker.py`, `audit_log.py`)** — Sits after **AI Agent 3** and before **Output** to handle **Auditing & Logging**. Publishes completed/failed workflow runs idempotently to `fieldshift.workflow.completed.v1` on local Apache Kafka (`127.0.0.1:9092`) with durable SQLite `.kafka-offset` checkpoints and streams consumed events into UTC-midnight rotating audit logs (`logs/workflow.log`, `logs/errors.log`, `logs/kafka.log`).
 
 ---
 
@@ -97,6 +98,7 @@
 | **Backend API** | Python 3.11+, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2, SQLite (`WAL`) |
 | **ML & Geospatial** | `scikit-learn==1.9.0`, `joblib`, `pandas`, `numpy`, `scipy`, `rasterio`, `Pillow`, `pystac-client` |
 | **External Data & LLM** | NASA POWER, Open-Meteo, Copernicus Sentinel-2 (Element84 STAC), Copernicus DEM, ISRIC SoilGrids, Esri Imagery, GDACS, NASA EONET v3, Google Gemini / Ollama |
+| **Auditing & Logging** | Apache Kafka (`3.9.1`, `confluent-kafka`), `TimedRotatingFileHandler` (`workflow.log`, `errors.log`, `kafka.log`) |
 | **Hosting** | Vercel (Frontend + `/api/*` Proxy Rewrite), Railway (FastAPI Backend) |
 
 ---
@@ -203,10 +205,19 @@ Open **`http://127.0.0.1:5173`**. Vite proxies `/api/*` requests to `http://127.
 npm run typecheck
 npm run build
 
-# Backend unit, integration, Gemini & security tests
+# Backend unit, integration, Gemini, Kafka & security tests
 cd fieldshift
 python -m pytest -v
 ```
+
+### 4. *(Optional)* Run with Local Kafka Auditing & Logging
+With Docker Desktop running, install `confluent-kafka` and launch the broker (`apache/kafka:3.9.1` on `127.0.0.1:9092`) + FastAPI publisher/consumer:
+```powershell
+cd fieldshift
+pip install -r requirements-kafka.txt
+.\start-kafka.ps1
+```
+See [fieldshift/KAFKA.md](fieldshift/KAFKA.md) for topic management, replay, and rotating log details.
 
 ---
 

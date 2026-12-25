@@ -6,10 +6,12 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -22,6 +24,7 @@ from config.settings import PROJECT_ROOT, settings
 from phase1_ingest.aerial_tile_fetcher import fetch_stitched_aerial_photo
 from phase1_ingest.agent1_fetcher import get_farmer_by_id, load_farmers_registry
 from phase1_ingest.sentinel2_stac_client import fetch_sentinel2_parcel_grid, get_cached_sentinel_rgb_path
+from phase2_backend.audit_log import failure
 from phase2_backend.database import get_db_session, init_db
 from phase2_backend.models import DailyTelemetry, FarmParcel, ParcelHeatmap, WorkflowRun
 from phase2_backend.orchestrator import (
@@ -206,6 +209,8 @@ def _trigger_background_run(zone_id: str, priority: str | None, trigger_type: st
             )
             _state.finish_run(res)
         except Exception as exc:
+            if os.getenv("FIELDSHIFT_KAFKA") == "1":
+                failure("Workflow execution", exc)
             _state.fail_run(str(exc))
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -221,9 +226,30 @@ _scheduler = ScheduledSyncAgent(
 async def lifespan(app: FastAPI):
     init_db()
     seed_all_zone1_parcels()
-    _scheduler.start()
-    yield
-    _scheduler.stop()
+    worker = consumer = None
+    stop = threading.Event()
+    if os.getenv("FIELDSHIFT_KAFKA") == "1":
+        from phase2_backend.database import engine
+        from phase2_backend.kafka_worker import audit_loop, initialize, watch
+
+        if engine.dialect.name != "sqlite" or engine.url.database in (None, ":memory:"):
+            raise RuntimeError("Local Kafka publisher requires file-backed SQLite")
+        path = Path(engine.url.database).resolve()
+        checkpoint = path.with_name(path.name + ".kafka-offset")
+        initialize(path, checkpoint)
+        worker = threading.Thread(target=watch, args=(path, checkpoint, stop), daemon=True)
+        consumer = threading.Thread(target=audit_loop, args=(stop,), daemon=True)
+        consumer.start()
+        worker.start()
+    try:
+        _scheduler.start()
+        yield
+    finally:
+        _scheduler.stop()
+        stop.set()
+        if worker:
+            worker.join(timeout=16)
+            consumer.join(timeout=10)
 
 
 def _compute_monitor_html_csp() -> str:
@@ -646,6 +672,8 @@ def trigger_city_batch_sync(
                 )
                 _state.finish_run(res)
             except Exception as exc:
+                if os.getenv("FIELDSHIFT_KAFKA") == "1":
+                    failure("Workflow execution", exc)
                 _state.fail_run(str(exc))
 
     with _state.lock:

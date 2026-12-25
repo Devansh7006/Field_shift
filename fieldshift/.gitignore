@@ -22,3 +22,5 @@ data/db/*.db-journal
 *.hdf
 *.tif
 *.nc
+*.kafka-offset*
+/logs/

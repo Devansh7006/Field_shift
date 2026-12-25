@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable
 
 from config.settings import settings
@@ -79,6 +81,7 @@ class MultiAgentOrchestrator:
         {"id": "agent2_predict", "label": "AI Agent 2", "subtitle": "Data Refining & ML Algo", "lane": "intel"},
         {"id": "agent3_rotate", "label": "Rotation Engine", "subtitle": "11-District Scorecard", "lane": "intel"},
         {"id": "agent4_ollama", "label": "AI Agent 3", "subtitle": "Rotation, Climate & Disasters", "lane": "ai"},
+        {"id": "kafka", "label": "Kafka", "subtitle": "Auditing & Logging", "lane": "audit"},
         {"id": "main_agent", "label": "Main Agent", "subtitle": "Errors, Anomalies & Cyclones", "lane": "supervisor"},
     ]
 
@@ -304,6 +307,23 @@ class MultiAgentOrchestrator:
             node_states=node_results,
         )
 
+        # 8. Kafka: Auditing & Logging (after AI Agent 3, before Output)
+        kafka_res = self._exec(
+            "kafka",
+            emit,
+            lambda: self._run_kafka_audit(run_id, farmer_id, main_audit),
+            lambda r: (
+                f"Audited Run #{run_id} -> {r.get('topic')}"
+                if r.get("mode") == "kafka_live"
+                else (
+                    f"Kafka {r.get('mode', 'standby')}"
+                    if r.get("status") != "degraded"
+                    else f"Kafka degraded ({r.get('error', 'offline')})"
+                )
+            ),
+        )
+        self._update_logged_nodes(run_id, node_results)
+
         return {
             "run_id": run_id,
             "zone_id": farmer_id,
@@ -318,6 +338,7 @@ class MultiAgentOrchestrator:
             "rotations": rot_res,
             "ai_advice": ai_res,
             "main_audit": main_audit,
+            "kafka": kafka_res,
             "nodes": node_results,
         }
 
@@ -500,6 +521,88 @@ class MultiAgentOrchestrator:
             "total_parcel_telemetry_rows": total_rows,
             "prior_workflow_runs": total_runs,
         }
+
+    def _run_kafka_audit(
+        self,
+        run_id: int,
+        farmer_id: str,
+        main_audit: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Step 8: Stream audited workflow summary to Kafka when FIELDSHIFT_KAFKA=1."""
+        t0 = time.perf_counter()
+        topic = "fieldshift.workflow.completed.v1"
+        if os.getenv("FIELDSHIFT_KAFKA") != "1":
+            return {
+                "agent": "Kafka — Auditing & Logging",
+                "role": "Auditing & Logging",
+                "status": "ok",
+                "mode": "audit_standby",
+                "topic": topic,
+                "run_id": run_id,
+                "zone_id": farmer_id,
+                "integrity": (main_audit or {}).get("overall_integrity"),
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+                "note": "Audit standby (start with FIELDSHIFT_KAFKA=1 and broker on 127.0.0.1:9092 to stream events).",
+            }
+
+        try:
+            from phase2_backend.audit_log import failure
+            from phase2_backend.database import engine
+            from phase2_backend.kafka_lab import ensure_topic
+            from phase2_backend.kafka_worker import forward
+
+            if engine.dialect.name != "sqlite" or engine.url.database in (None, ":memory:"):
+                raise RuntimeError("Local Kafka publisher requires file-backed SQLite")
+
+            db_path = Path(engine.url.database).resolve()
+            checkpoint = db_path.with_name(db_path.name + ".kafka-offset")
+            ensure_topic()
+            published_count = forward(db_path, checkpoint)
+            return {
+                "agent": "Kafka — Auditing & Logging",
+                "role": "Auditing & Logging",
+                "status": "ok",
+                "mode": "kafka_live",
+                "topic": topic,
+                "run_id": run_id,
+                "zone_id": farmer_id,
+                "published_runs": published_count,
+                "audit_logs": ["logs/workflow.log", "logs/errors.log", "logs/kafka.log"],
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+        except Exception as exc:
+            try:
+                from phase2_backend.audit_log import failure
+
+                failure("Kafka pipeline node", exc)
+            except Exception:
+                pass
+            return {
+                "agent": "Kafka — Auditing & Logging",
+                "role": "Auditing & Logging",
+                "status": "degraded",
+                "mode": "kafka_unavailable",
+                "topic": topic,
+                "run_id": run_id,
+                "zone_id": farmer_id,
+                "error": type(exc).__name__,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+
+    def _update_logged_nodes(self, run_id: int, node_states: dict[str, Any]) -> None:
+        if run_id <= 0 or "kafka" not in node_states:
+            return
+        compact_nodes = {}
+        for nid, nd in node_states.items():
+            out = nd.get("output")
+            if nid == "sentinel2" and isinstance(out, dict):
+                out = {k: v for k, v in out.items() if k != "grids"}
+            compact_nodes[nid] = {**nd, "output": out}
+        with get_db_session() as db:
+            run = db.get(WorkflowRun, run_id)
+            if run is not None:
+                run.node_states_json = json.dumps(compact_nodes)
+                db.commit()
 
     def _log_workflow_run(
         self,
