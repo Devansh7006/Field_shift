@@ -225,3 +225,7 @@ See [fieldshift/KAFKA.md](fieldshift/KAFKA.md) for topic management, replay, and
 
 - **Backend (Railway):** Set Root Directory to `fieldshift`, Start Command to `uvicorn phase2_backend.monitor_app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips="*"`, and configure production variables (`RAILPACK_DEPLOY_APT_PACKAGES=libexpat1`, `FIELDSHIFT_ENV=production`, `FIELDSHIFT_SESSION_SECRET`, `ADMIN_API_KEY`, `GEMINI_API_KEY`, `COOKIE_SECURE=true`, `ENFORCE_HTTPS=true`, `ALLOWED_ORIGINS=https://nasa-five-flax.vercel.app`).
 - **Frontend (Vercel):** Deploy repository root with Vite defaults (`npm run build` -> `dist`). `vercel.json` proxies `/api/*` directly to the Railway backend and serves production HTTP security headers.
+
+## Optional backend cache
+
+[Enable Redis caching and configure forecast TTL](fieldshift/WEATHER_CACHE.md).

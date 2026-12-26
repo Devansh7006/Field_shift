@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from config.settings import settings
+from phase1_ingest import weather_cache
 from phase1_ingest.live_weather_bridge import fetch_live_weather_bridge
 from phase1_ingest.nasa_power_client import fetch_nasa_power_daily
 from phase1_ingest.sentinel2_stac_client import (
@@ -149,6 +150,12 @@ def check_and_sync_nasa_power(zone_id: str, lat: float, lon: float) -> dict[str,
 def check_and_sync_live_weather(zone_id: str, lat: float, lon: float) -> dict[str, Any]:
     """Serve 14-day live forecast from DB when fresh, else fetch Open-Meteo bridge."""
     t0 = time.perf_counter()
+    # Forecast coverage alone cannot prove a recent fetch after Redis expiry.
+    if weather_cache.enabled():
+        result = fetch_live_weather_bridge(lat, lon, past_days=3, forecast_days=14)
+        result["sync_action"] = "redis_hit" if result["cache"] == "hit" else "delta_updated"
+        return result
+
     min_forecast_end = (date.today() + timedelta(days=12)).isoformat()
     window_start = (date.today() - timedelta(days=3)).isoformat()
 

@@ -181,11 +181,11 @@ class MultiAgentOrchestrator:
             ),
             "live_weather": (
                 lambda: check_and_sync_live_weather(farmer_id, lat, lon),
-                lambda r: (
+                lambda r: (f"Redis hit ({r.get('record_count', 0)}d)" if r.get("cache") == "hit" else (
                     f"DB Verified ({r.get('record_count', 0)}d)"
                     if r.get("sync_action") == "db_match_skip"
                     else f"+14d Forecast (Storms: {r.get('storm_gust_days', 0)})"
-                ),
+                )),
             ),
             "dem_terrain": (
                 lambda: check_and_sync_dem(farmer_id, bbox),

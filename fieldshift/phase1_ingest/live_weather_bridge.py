@@ -6,6 +6,7 @@ import time
 from typing import Any
 import requests
 
+from phase1_ingest import weather_cache
 from phase1_ingest.biophysical_features import compute_gdd, compute_vpd_kpa
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -41,6 +42,13 @@ def fetch_live_weather_bridge(
         "timezone": "Asia/Kolkata",
     }
 
+    result, cache = weather_cache.forecast(params, lambda: _fetch_daily(params, timeout), _normalize)
+    result["cache"] = cache
+    result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return result
+
+
+def _fetch_daily(params, timeout):
     last_exc: Exception | None = None
     daily: dict[str, Any] = {}
     for attempt in range(2):
@@ -57,6 +65,10 @@ def fetch_live_weather_bridge(
     if last_exc is not None:
         raise last_exc
 
+    return daily
+
+
+def _normalize(daily):
     dates = daily.get("time", [])
     wcodes = daily.get("weather_code", [0] * len(dates))
     gusts = daily.get("wind_gusts_10m_max", [0.0] * len(dates))
@@ -93,11 +105,9 @@ def fetch_live_weather_bridge(
             }
         )
 
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     return {
         "source": "Open-Meteo NRT + 14-Day Forecast",
         "status": "ok" if records else "error",
-        "latency_ms": elapsed_ms,
         "record_count": len(records),
         "frost_alert_days": sum(1 for r in records if r["frost_risk_le_4C"]),
         "heat_alert_days": sum(1 for r in records if r["heat_stress_ge_35C"]),
