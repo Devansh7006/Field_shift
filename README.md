@@ -54,27 +54,21 @@
 ```mermaid
 flowchart TD
     Main["Main Agent (Supervisor)<br/>Step Reports + GDACS/EONET Hazards"]
-    Start(["Start Trigger"]) --> A1["Agent 1 · Delta-Sync & Ingestion"]
+    Start(["Start Trigger"]) --> A1["Agent 1 · Parallel Delta-Sync & Caching"]
     Start -. Report .-> Main
     A1 -. Report .-> Main
 
-    subgraph Ingest["Agent 1 Parallel Sources"]
-        direction LR
-        Sources["NASA POWER · Copernicus DEM<br/>ISRIC SoilGrids · Sentinel-2"]
-        Weather{"Open-Meteo 14d Forecast"}
-        Weather -->|Redis enabled| Redis{"Redis Cache<br/>600s default TTL"}
-        Redis -->|Hit| DB
-        Redis -->|Miss / Bypass| OM["Open-Meteo API"]
-        Weather -->|Redis off| Coverage{"SQLite 14d Coverage OK?"}
-        Coverage -->|Yes| DB
-        Coverage -->|No| OM
-        OM -->|Success + Cache Set| DB
-        OM -. Upstream fail fallback .-> Coverage
+    subgraph Ingest["Agent 1 Fetchers · Redis + Spatial Cell + SQLite Cache"]
+        direction TB
+        F1["NASA POWER · 900s Cell / Redis + SQLite Delta"]
+        F2["Open-Meteo 14d · 600s Redis TTL / SQLite Fallback"]
+        F3["Copernicus DEM · Static SQLite / 86400s Redis"]
+        F4["ISRIC SoilGrids · Static SQLite / 86400s Redis"]
+        F5["Sentinel-2 10m · 900s STAC Cell / Redis + SQLite Raster"]
     end
 
-    A1 --> Sources
-    A1 --> Weather
-    Sources --> DB[("Zone 1 SQLite DB<br/>245 Parcels")]
+    A1 --> F1 & F2 & F3 & F4 & F5
+    F1 & F2 & F3 & F4 & F5 --> DB[("Zone 1 SQLite DB<br/>245 Parcels")]
     DB -. Report .-> Main
     DB --> A2["Agent 2 · RF & DT Crop Stress Model"]
     A2 -. Report .-> Main
@@ -87,10 +81,10 @@ flowchart TD
     Topic --> Consumer["Audit Consumer"] --> Logs["logs/workflow.log · errors.log · kafka.log"]
 ```
 
-Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache result and configured TTL for the selected run. The TTL is a policy value, not a countdown. **Kafka** shows the audit step’s mode. A successful publish does not confirm a file write.
+Click any of the 5 **Agent 1 fetcher nodes** (`NASA POWER`, `Open-Meteo`, `Copernicus DEM`, `ISRIC SoilGrids`, `Sentinel-2 10m`) in the backend monitor to inspect its data source, cache layer (`Redis hit`, `Redis miss`, `Redis bypass`, `Memory`, `SQLite`), and configured TTL. The TTL is a fixed policy value (reads do not extend expiry). **Kafka** displays its active mode (`Live`, `Standby`, or `Unavailable`) alongside execution latency.
 
 ### Multi-Agent Backend Pipeline (`fieldshift/`)
-1. **AI Agent 1 (`phase1_ingest/` & `phase2_backend/delta_sync.py`)** — Concurrently synchronizes NASA POWER daily agroclimatology/MERRA-2 soil moisture, Open-Meteo 14-day forecasts & storm gusts, Copernicus 30m DEM elevation grids, ISRIC SoilGrids 250m profiles, Esri World Imagery aerial tiles (with thread-safe locking & atomic disk writes), and Sentinel-2 L2A 10m COGs warped pixel-for-pixel into `EPSG:3857` with cloud masking (`SCL`), caching verified grids in SQLite (`WAL`).
+1. **AI Agent 1 (`phase1_ingest/` & `phase2_backend/delta_sync.py`)** — Concurrently synchronizes NASA POWER daily agroclimatology/MERRA-2 soil moisture (`900s` 0.25° cell/Redis cache + SQLite delta), Open-Meteo 14-day forecasts & storm gusts (`600s` Redis TTL + SQLite fallback), Copernicus 30m DEM elevation grids & ISRIC SoilGrids 250m profiles (static SQLite + `86400s` Redis), Esri World Imagery aerial tiles (thread-safe locked disk cache), and Sentinel-2 L2A 10m COGs warped pixel-for-pixel into `EPSG:3857` with cloud masking (`SCL`, `900s` STAC Redis/memory check + SQLite raster).
 2. **AI Agent 2 (`phase2_backend/prediction_agent.py`)** — Bridges CERES solar lag with Open-Meteo irradiance, evaluates SHA-256-verified **Random Forest** and **Decision Tree** stress models, computes 5-year climate anomalies, and performs **NW / NE / SW / SE** quadrant diagnostics.
 3. **Main Supervisor Agent (`phase2_backend/main_agent.py`)** — Receives live step-by-step completion/error reports from every node, cross-verifies active (`<=72h`) high-severity hazards across **GDACS**, **NASA EONET v3**, and local 14-day storm data, and compiles the integrity verdict.
 4. **AI Agent 3 (`phase2_backend/rotation_engine.py`, `ollama_advisor.py`)** — Ranks 4 Zone 1 crop rotations against empirical water/nitrogen/pest/cash-income tradeoffs and synthesizes farmer checklists via **Google Gemini** (`GEMINI_API_KEY`), local **Ollama** (`gemma3:4b`), or deterministic fallback.
@@ -153,14 +147,20 @@ Field_shift/
 │       └── reactbits/                  # GlideSelect, Magnet, etc.
 └── fieldshift/
     ├── artifacts/                      # RF/DT .pkl models, baselines, scorecard & checksums.sha256
-    ├── config/                         # settings.py, Zone 1 registry (245 areas), crop KB
+    ├── config/                         # settings.py (TTLs/Redis/DB), Zone 1 registry (245 areas), crop KB
     ├── data/db/fieldshift.db           # Pre-seeded Zone 1 SQLite database
-    ├── phase1_ingest/                  # NASA POWER, Open-Meteo, DEM, SoilGrids, Sentinel-2, Esri (locked cache)
-    ├── phase2_backend/                 # monitor_app.py, security.py, orchestrator.py, delta_sync.py, agents
-    ├── phase3_frontend/monitor.html    # Live DAG workflow canvas & spatial inspector
-    ├── tests/                          # pytest unit, integration, Gemini & security tests
+    ├── phase1_ingest/                  # NASA POWER, Open-Meteo, DEM, SoilGrids, Sentinel-2, weather_cache, Esri
+    ├── phase2_backend/                 # monitor_app.py, orchestrator.py, delta_sync.py, kafka_lab/worker, agents
+    ├── phase3_frontend/monitor.html    # Live DAG workflow canvas, cache/TTL badges & spatial inspector
+    ├── tests/                          # pytest unit, integration, cache, Kafka, Gemini & security tests
     ├── .env.example                    # Environment variable template
-    └── requirements.txt                # Constrained Python dependencies
+    ├── compose.redis.yaml              # Local Redis container for shared TTL caching
+    ├── compose.kafka.yaml              # Local Apache Kafka container for audit logging
+    ├── ARCHITECTURE.md                 # System & workflow architecture details
+    ├── KAFKA.md                        # Kafka producer/consumer audit & log rotation guide
+    ├── WEATHER_CACHE.md                # Multi-fetcher caching & TTL reference
+    ├── requirements.txt                # Constrained Python dependencies
+    └── requirements-kafka.txt          # Optional confluent-kafka dependency
 ```
 
 ---
@@ -245,6 +245,16 @@ See [fieldshift/KAFKA.md](fieldshift/KAFKA.md) for topic management, replay, and
 - **Backend (Railway):** Set Root Directory to `fieldshift`, Start Command to `uvicorn phase2_backend.monitor_app:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --proxy-headers --forwarded-allow-ips="*"`, and configure production variables (`RAILPACK_DEPLOY_APT_PACKAGES=libexpat1`, `FIELDSHIFT_ENV=production`, `FIELDSHIFT_SESSION_SECRET`, `ADMIN_API_KEY`, `GEMINI_API_KEY`, `COOKIE_SECURE=true`, `ENFORCE_HTTPS=true`, `ALLOWED_ORIGINS=https://nasa-five-flax.vercel.app`).
 - **Frontend (Vercel):** Deploy repository root with Vite defaults (`npm run build` -> `dist`). `vercel.json` proxies `/api/*` directly to the Railway backend and serves production HTTP security headers.
 
-## Optional backend cache
+## Backend Caching & TTL Policy
 
-[Enable Redis caching and configure forecast TTL](fieldshift/WEATHER_CACHE.md).
+All 5 Agent 1 fetchers are cached according to how frequently their source updates (live `GDACS / EONET` hazard feeds remain uncached):
+
+| Fetcher | Cache Layers | Default TTL |
+| :--- | :--- | :--- |
+| **Open-Meteo** (`live_weather`) | Redis (`FIELDSHIFT_WEATHER_TTL_SECONDS`) + SQLite 14d fallback/reuse | **`600s`** (10 min) |
+| **NASA POWER** (`nasa_power`) | SQLite delta rows + Redis / 0.25° cell cache (`FIELDSHIFT_CELL_TTL_SECONDS`) | **`900s`** (15 min) |
+| **Sentinel-2 10m** (`sentinel2`) | SQLite raster + Redis / 0.1° STAC check (`FIELDSHIFT_CELL_TTL_SECONDS`) | **`900s`** (15 min) |
+| **Copernicus DEM** (`dem_terrain`) | Permanent SQLite + Redis (`FIELDSHIFT_STATIC_TTL_SECONDS`) | **`86400s`** Redis / **Static** SQLite |
+| **ISRIC SoilGrids** (`soilgrids`) | Permanent SQLite + Redis (`FIELDSHIFT_STATIC_TTL_SECONDS`) | **`86400s`** Redis / **Static** SQLite |
+
+See [fieldshift/WEATHER_CACHE.md](fieldshift/WEATHER_CACHE.md) to enable Redis locally (`docker compose -p fieldshift-cache -f compose.redis.yaml up -d --wait`).

@@ -9,27 +9,21 @@ A multi-resolution, DB-first agricultural monitoring, biophysical stress diagnos
 ```mermaid
 flowchart TD
     Main["Main Agent (Supervisor)<br/>Step Reports + GDACS/EONET Hazards"]
-    Start(["Start Trigger"]) --> A1["Agent 1 · Delta-Sync & Ingestion"]
+    Start(["Start Trigger"]) --> A1["Agent 1 · Parallel Delta-Sync & Caching"]
     Start -. Report .-> Main
     A1 -. Report .-> Main
 
-    subgraph Ingest["Agent 1 Parallel Sources"]
-        direction LR
-        Sources["NASA POWER · Copernicus DEM<br/>ISRIC SoilGrids · Sentinel-2"]
-        Weather{"Open-Meteo 14d Forecast"}
-        Weather -->|Redis enabled| Redis{"Redis Cache<br/>600s default TTL"}
-        Redis -->|Hit| DB
-        Redis -->|Miss / Bypass| OM["Open-Meteo API"]
-        Weather -->|Redis off| Coverage{"SQLite 14d Coverage OK?"}
-        Coverage -->|Yes| DB
-        Coverage -->|No| OM
-        OM -->|Success + Cache Set| DB
-        OM -. Upstream fail fallback .-> Coverage
+    subgraph Ingest["Agent 1 Fetchers · Redis + Spatial Cell + SQLite Cache"]
+        direction TB
+        F1["NASA POWER · 900s Cell / Redis + SQLite Delta"]
+        F2["Open-Meteo 14d · 600s Redis TTL / SQLite Fallback"]
+        F3["Copernicus DEM · Static SQLite / 86400s Redis"]
+        F4["ISRIC SoilGrids · Static SQLite / 86400s Redis"]
+        F5["Sentinel-2 10m · 900s STAC Cell / Redis + SQLite Raster"]
     end
 
-    A1 --> Sources
-    A1 --> Weather
-    Sources --> DB[("Zone 1 SQLite DB<br/>245 Parcels")]
+    A1 --> F1 & F2 & F3 & F4 & F5
+    F1 & F2 & F3 & F4 & F5 --> DB[("Zone 1 SQLite DB<br/>245 Parcels")]
     DB -. Report .-> Main
     DB --> A2["Agent 2 · RF & DT Crop Stress Model"]
     A2 -. Report .-> Main
@@ -42,7 +36,7 @@ flowchart TD
     Topic --> Consumer["Audit Consumer"] --> Logs["logs/workflow.log · errors.log · kafka.log"]
 ```
 
-Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache result and configured TTL for the selected run. The TTL is a policy value, not a countdown. **Kafka** shows the audit step’s mode. A successful publish does not confirm a file write.
+Click any of the 5 **Agent 1 fetcher nodes** (`NASA POWER`, `Open-Meteo`, `Copernicus DEM`, `ISRIC SoilGrids`, `Sentinel-2 10m`) in the backend monitor to inspect its data source, cache layer (`Redis hit`, `Redis miss`, `Redis bypass`, `Memory`, `SQLite`), and configured TTL. The TTL is a fixed policy value (reads do not extend expiry). **Kafka** displays its active mode (`Live`, `Standby`, or `Unavailable`) alongside execution latency.
 
 ### Pipeline Stages
 1. **`AI Agent 1` (`phase1_ingest/`)** — Executes 5 essential fetchers concurrently with bounded retries (zero synthetic fallbacks):
@@ -154,7 +148,7 @@ python -m uvicorn phase2_backend.monitor_app:app --host 127.0.0.1 --port 8000
 ```
 Open **`http://127.0.0.1:8000`** in your browser:
 - Select **City** → **Area** from the bottom dock and click **Execute workflow**.
-- Click any node (**`Main Agent`**, **`AI Agent 1`**, **`Sentinel-2 10m`**, **`DB`**, **`AI Agent 2`**, **`AI Agent 3`**) to inspect live pixel overlays (`NDVI`, `BSI`, `NDWI`, `Same-Day S2 RGB`, `Esri Aerial`), ML rules, hazard verification, and crop rotation trade-offs.
+- Click any node (**`Main Agent`**, **`AI Agent 1`** or any of the 5 fetchers, **`Sentinel-2 10m`**, **`DB`**, **`AI Agent 2`**, **`AI Agent 3`**, **`Kafka`**) to inspect live pixel overlays (`NDVI`, `BSI`, `NDWI`, `Same-Day S2 RGB`, `Esri Aerial`), cache layer & TTLs, ML rules, hazard verification, crop rotation trade-offs, and Kafka audit status.
 
 ### 5. Useful Backend API Endpoints
 ```bash
