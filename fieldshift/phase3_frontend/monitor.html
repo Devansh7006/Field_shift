@@ -135,6 +135,13 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
 
+    .cache-tag {
+      position: absolute; top: calc(100% + 5px); white-space: nowrap;
+      font-size: 10px; background: #212b36; color: #9fd8ff;
+      border: 1px solid #415970; border-radius: 5px; padding: 3px 7px;
+    }
+    .cache-tag[data-result="hit"] { background: #13382c; color: #86efac; border-color: #287754; }
+    .cache-tag[data-result="bypass"] { background: #382811; color: #fcd34d; border-color: #8c672a; }
     .lbl-wrap { margin-top: 7px; text-align: center; max-width: 145px; }
     .lbl-title { font-size: 12px; font-weight: 600; color: #f4f4f5; line-height: 1.25; }
     .lbl-sub { font-size: 10px; color: var(--muted); margin-top: 2px; line-height: 1.2; }
@@ -323,6 +330,7 @@
           <div class="lbl-title">Open-Meteo</div>
           <div class="lbl-sub" id="sub-live_weather">14d Bridge</div>
         </div>
+        <span class="cache-tag" id="weather-cache">Redis · —</span>
       </div>
 
       <div class="n8n-node" data-id="dem_terrain" style="left: 252px; top: 382px;">
@@ -579,7 +587,7 @@
       ["db_persist", "agent2_predict", "DB -> ML"],
       ["agent2_predict", "agent4_ollama", "Diagnosis"],
       ["agent4_ollama", "kafka", "Audit Event"],
-      ["kafka", "respond", "Logged"]
+      ["kafka", "respond", "Brief"]
     ];
 
     const SUB_EDGES = [
@@ -725,6 +733,20 @@
           else if (nd && nd.latency_ms !== null) subEl.textContent = `${nd.latency_ms} ms`;
         }
       });
+
+      const cache = state.weather_cache || {};
+      const tag = document.getElementById("weather-cache");
+      const historic = state.nodes.live_weather?.has_output && !cache.result;
+      const ttl = historic ? null : cache.result ? cache.run_ttl_seconds : cache.ttl_seconds;
+      const label = {hit: "Redis hit", miss: "Redis miss", bypass: "Redis bypass",
+                     sqlite: "SQLite reuse", disabled: "Redis off"}[cache.result];
+      tag.dataset.result = cache.result || "";
+      tag.textContent = historic ? "Cache unknown" : (label || (cache.enabled ? "Redis" : "Redis off")) +
+        (ttl ? ` · TTL ${ttl}s` : "");
+      tag.title = "Open-Meteo cache policy for this run. Select the node for details.";
+      const mode = {kafka_live: "Live", audit_standby: "Standby",
+                    kafka_unavailable: "Unavailable"}[state.kafka_mode];
+      document.getElementById("sub-kafka").textContent = mode || "Audit logging";
 
       if (state.llm_provider) {
         const isGemini = state.llm_provider === "gemini";
@@ -987,6 +1009,20 @@
           <p><strong>Quadrant Action:</strong> ${esc(a.quadrant_action || "")}</p>
           <p><strong>Rotation Plan:</strong> ${esc(a.rotation_rationale || "")}</p>
           ${chk.length ? `<p><strong>Immediate Checklist:</strong></p><ul>${chk.map(c => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
+        </div>`;
+      } else if (apiId === "live_weather" && out) {
+        const detail = {
+          hit: "Redis supplied the forecast. Reading it does not extend its lifetime.",
+          miss: "No usable Redis entry. Fieldshift requested a fresh forecast.",
+          bypass: "Redis read or write failed. Fieldshift used Open-Meteo directly.",
+          sqlite: "Redis was off. SQLite already covered the forecast window.",
+          disabled: "Redis was off. Fieldshift fetched the forecast directly."
+        }[out.cache];
+        dVisual.style.display = "block";
+        dVisual.innerHTML = `<div class="ai-text">
+          <p><strong>Forecast source</strong> · ${esc(out.source || "Unknown")}</p>
+          <p>${esc(detail || "No cache information recorded for this run.")}</p>
+          ${out.cache_ttl_seconds ? `<p>Configured TTL · ${esc(out.cache_ttl_seconds)} seconds</p>` : ""}
         </div>`;
       } else if (apiId === "kafka" && out) {
         dVisual.style.display = "block";

@@ -46,3 +46,22 @@ def test_farmer_aerial_image_endpoint():
     assert img_resp.status_code == 200
     assert img_resp.headers["content-type"] == "image/jpeg"
     assert len(img_resp.content) > 5000
+
+
+def test_workflow_cache_and_audit_metadata(monkeypatch):
+    from phase2_backend import monitor_app as monitor
+
+    state = monitor._WorkflowState()
+    monkeypatch.setattr(monitor, "_state", state)
+    monkeypatch.setattr(monitor.settings, "redis_url", "redis://private-host")
+    monkeypatch.setattr(monitor.settings, "weather_ttl", 300)
+    state.update_node("live_weather", "success", {"output": {"cache": "hit", "cache_ttl_seconds": 600}})
+    state.update_node("kafka", "success", {"output": {"mode": "audit_standby"}})
+    response = client.get("/api/workflow/status")
+    assert "private-host" not in response.text
+    assert response.json()["weather_cache"] == {
+        "enabled": True, "ttl_seconds": 300, "result": "hit", "run_ttl_seconds": 600
+    }
+    assert response.json()["kafka_mode"] == "audit_standby"
+    monkeypatch.setattr(monitor.settings, "redis_url", "")
+    assert client.get("/api/workflow/status").json()["weather_cache"]["ttl_seconds"] is None

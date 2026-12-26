@@ -25,11 +25,10 @@ sync_agent_logs (run_id, started_at, completed_at, source, records_inserted, sta
 
 ---
 
-## 3. Autonomous Sync Agent Loop (`phase2_backend/sync_agent.py`)
+## 3. Scheduled and manual workflows
 
-1. Inspect `MAX(date)` in `daily_telemetry` per active parcel.
-2. Fetch incremental NASA POWER window `[last_date - 2 days .. today - 3 days]` (overlap refreshes provisional days).
-3. Fetch Open-Meteo bridge `[today - 2 days .. today + 7 days]` for immediate frost/heat alerts.
-4. Query Element84 STAC (`sentinel-2-l2a`, cloud cover < 15%) for scenes newer than `MAX(scene_date)` in `parcel_heatmaps`.
-5. Compute biophysical indices (`VPD`, `PAW`, `CWSI`, `NDVI`, `BSI`, `NDWI`) and detect field-prep transitions (`BSI` spike + `NDVI < 0.25`).
-6. Commit transactionally and record metrics to `sync_agent_logs`.
+`ScheduledSyncAgent` in `phase2_backend/orchestrator.py` selects a parcel for a scheduled run. Both manual and scheduled workflows use the [backend pipeline](README.md#architecture-overview).
+
+The Open-Meteo bridge requests three days of history and a 14-day forecast. With [Redis enabled](WEATHER_CACHE.md), the first request after expiry fetches new data even when SQLite still covers those dates. The workflow saves node metadata for later inspection. The [Kafka audit step](KAFKA.md) follows persistence.
+
+`GET /api/workflow/status` returns current cache policy in `weather_cache.enabled` and `ttl_seconds`. The selected run supplies `result`, `run_ttl_seconds` and `kafka_mode`. Missing values represent unavailable information. These fields do not probe Redis or Kafka availability.

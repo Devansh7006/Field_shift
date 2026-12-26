@@ -179,6 +179,7 @@ def check_and_sync_live_weather(zone_id: str, lat: float, lon: float) -> dict[st
         records = [_db_row_to_dict(r) for r in rows]
         return {
             "source": "SQLite DB Verified (14d Forecast up to date)",
+            "cache": "sqlite",
             "status": "ok",
             "sync_action": "db_match_skip",
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),

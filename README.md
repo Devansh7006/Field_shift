@@ -51,25 +51,34 @@
 
 ## System Architecture
 
-```text
-                             ┌──────────────────────────────────────────────┐
-                             │                 Main Agent                   │
-                             │ (Step-by-Step Reports • Anomalies • High     │
-                             │  Severity GDACS/EONET & 14d Storm Radar)     │
-                             └──────┬───────────────┬───────────────┬───────┘
-                                    │               │               │
-┌───────┐     ┌─────────────┐  new  ▼    ┌──────┐   ▼    ┌──────────▼─┐     ┌───────────▼──────────┐     ┌────────────────────┐     ┌────────┐
-│ Start │ ──► │ AI Agent 1  │ ◄────────► │  DB  │ ─────► │ AI Agent 2 │ ──► │      AI Agent 3      │ ──► │       Kafka        │ ──► │ Output │
-└───────┘     │ 5 Essential │  delta     │Zone 1│        │Refining +  │     │ Rotation + Climate + │     │ Auditing & Logging │     └────────┘
-              │URL Fetchers │  only      │SQLite│        │RF/DT Model │     │ Disasters (Gemini /  │     │ (Completed Events  │
-              └──────┬──────┘            └──────┘        └────────────┘     │  Ollama / Fallback)  │     │  & Rotating Logs)  │
-                     │                                                      └──────────────────────┘     └────────────────────┘
-       ┌─────────────┼─────────────┬─────────────┬─────────────┐
-       ▼             ▼             ▼             ▼             ▼
-  NASA POWER    Open-Meteo   Copernicus DEM  ISRIC Soil    Sentinel-2 10m
-  (Climate/     (14d Storms   (30m Slope &    Grids 250m   (EPSG:3857 NDVI,
-   MERRA-2)      & ET0 Gap)    Elevation)    (Clay/SOC/pH)  BSI, NDWI, RGB)
+```mermaid
+flowchart TD
+    Start --> A1[Agent 1 · Parallel ingestion]
+    A1 --> Sources[NASA POWER · DEM · SoilGrids · Sentinel-2]
+    A1 --> Weather{Open-Meteo forecast}
+    Weather -->|Redis enabled| Redis{Redis · 600 s default TTL}
+    Redis -->|Hit| DB[(Zone 1 SQLite)]
+    Redis -->|Miss or unavailable| API[Open-Meteo API]
+    Weather -->|Redis off| Coverage{SQLite coverage sufficient?}
+    Coverage -->|Yes| DB
+    Coverage -->|No| API
+    API --> DB
+    API -. Successful refresh .-> Redis
+    Sources --> DB
+    DB --> A2[Agent 2 · RF and DT prediction]
+    A2 --> A3[Agent 3 · Rotation and advice]
+    Hazards[GDACS and EONET] --> A3
+    A3 --> Main[Main Agent · Integrity audit]
+    Main --> Saved[(Saved workflow run)]
+    Saved --> Audit[Kafka audit step]
+    Audit --> Output[Farmer brief]
+    Audit -. Enabled .-> Topic[Kafka topic]
+    Saved -. Background retry .-> Topic
+    Topic --> Consumer[Audit consumer]
+    Consumer --> Logs[Rotating log files]
 ```
+
+Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache result and configured TTL for the selected run. The TTL is a policy value, not a countdown. **Kafka** shows the audit step’s mode. A successful publish does not confirm a file write.
 
 ### Multi-Agent Backend Pipeline (`fieldshift/`)
 1. **AI Agent 1 (`phase1_ingest/` & `phase2_backend/delta_sync.py`)** — Concurrently synchronizes NASA POWER daily agroclimatology/MERRA-2 soil moisture, Open-Meteo 14-day forecasts & storm gusts, Copernicus 30m DEM elevation grids, ISRIC SoilGrids 250m profiles, Esri World Imagery aerial tiles (with thread-safe locking & atomic disk writes), and Sentinel-2 L2A 10m COGs warped pixel-for-pixel into `EPSG:3857` with cloud masking (`SCL`), caching verified grids in SQLite (`WAL`).
@@ -98,6 +107,7 @@
 | **Backend API** | Python 3.11+, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2, SQLite (`WAL`) |
 | **ML & Geospatial** | `scikit-learn==1.9.0`, `joblib`, `pandas`, `numpy`, `scipy`, `rasterio`, `Pillow`, `pystac-client` |
 | **External Data & LLM** | NASA POWER, Open-Meteo, Copernicus Sentinel-2 (Element84 STAC), Copernicus DEM, ISRIC SoilGrids, Esri Imagery, GDACS, NASA EONET v3, Google Gemini / Ollama |
+| **Weather cache** | [Redis and Open-Meteo TTL](fieldshift/WEATHER_CACHE.md) · [Backend monitor](fieldshift/README.md) |
 | **Auditing & Logging** | Apache Kafka (`3.9.1`, `confluent-kafka`), `TimedRotatingFileHandler` (`workflow.log`, `errors.log`, `kafka.log`) |
 | **Hosting** | Vercel (Frontend + `/api/*` Proxy Rewrite), Railway (FastAPI Backend) |
 

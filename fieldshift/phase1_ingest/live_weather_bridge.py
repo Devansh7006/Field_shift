@@ -44,6 +44,8 @@ def fetch_live_weather_bridge(
 
     result, cache = weather_cache.forecast(params, lambda: _fetch_daily(params, timeout), _normalize)
     result["cache"] = cache
+    if cache != "disabled":
+        result["cache_ttl_seconds"] = weather_cache.settings.weather_ttl
     result["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return result
 

@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import func
 
+from phase1_ingest import weather_cache
 from config.settings import PROJECT_ROOT, settings
 from phase1_ingest.aerial_tile_fetcher import fetch_stitched_aerial_photo
 from phase1_ingest.agent1_fetcher import get_farmer_by_id, load_farmers_registry
@@ -174,6 +175,13 @@ class _WorkflowState:
                     "last_auto_sync_utc": scheduler.last_auto_sync_utc,
                     "last_synced_zone_id": scheduler.last_synced_zone_id,
                 },
+                "weather_cache": {
+                    "enabled": weather_cache.enabled(),
+                    "ttl_seconds": settings.weather_ttl if weather_cache.enabled() else None,
+                    "result": (self.nodes["live_weather"]["output"] or {}).get("cache"),
+                    "run_ttl_seconds": (self.nodes["live_weather"]["output"] or {}).get("cache_ttl_seconds"),
+                },
+                "kafka_mode": (self.nodes["kafka"]["output"] or {}).get("mode"),
                 "nodes": compact_nodes,
                 "logs": self.logs[-35:],
             }

@@ -6,25 +6,34 @@ A multi-resolution, DB-first agricultural monitoring, biophysical stress diagnos
 
 ## Architecture Overview
 
-```text
-                             ┌──────────────────────────────────────────────┐
-                             │                 Main Agent                   │
-                             │ (Error Audit • Anomalies • High-Severity     │
-                             │  GDACS/EONET Cyclones & 14d Storm Radar)     │
-                             └──────┬───────────────┬───────────────┬───────┘
-                                    │               │               │
-┌───────┐     ┌─────────────┐  new  ▼    ┌──────┐   ▼    ┌──────────▼─┐     ┌───────────▼──────────┐     ┌────────┐
-│ Start │ ──► │ AI Agent 1  │ ◄────────► │  DB  │ ─────► │ AI Agent 2 │ ──► │      AI Agent 3      │ ──► │ Output │
-└───────┘     │ 5 Essential │  delta     │Zone 1│        │Refining +  │     │ Rotation + Climate + │     │ Brief  │
-              │URL Fetchers │  only      │SQLite│        │RF/DT Model │     │ Disasters (Ollama)   │     └────────┘
-              └──────┬──────┘            └──────┘        └────────────┘     └──────────────────────┘
-                     │
-       ┌─────────────┼─────────────┬─────────────┬─────────────┐
-       ▼             ▼             ▼             ▼             ▼
-  NASA POWER    Open-Meteo   Copernicus DEM  ISRIC Soil    Sentinel-2 10m
-  (Climate/     (14d Storms   (30m Slope &    Grids 250m   (EPSG:3857 NDVI,
-   MERRA-2)      & ET0 Gap)    Elevation)    (Clay/SOC/pH)  BSI, NDWI, RGB)
+```mermaid
+flowchart TD
+    Start --> A1[Agent 1 · Parallel ingestion]
+    A1 --> Sources[NASA POWER · DEM · SoilGrids · Sentinel-2]
+    A1 --> Weather{Open-Meteo forecast}
+    Weather -->|Redis enabled| Redis{Redis · 600 s default TTL}
+    Redis -->|Hit| DB[(Zone 1 SQLite)]
+    Redis -->|Miss or unavailable| API[Open-Meteo API]
+    Weather -->|Redis off| Coverage{SQLite coverage sufficient?}
+    Coverage -->|Yes| DB
+    Coverage -->|No| API
+    API --> DB
+    API -. Successful refresh .-> Redis
+    Sources --> DB
+    DB --> A2[Agent 2 · RF and DT prediction]
+    A2 --> A3[Agent 3 · Rotation and advice]
+    Hazards[GDACS and EONET] --> A3
+    A3 --> Main[Main Agent · Integrity audit]
+    Main --> Saved[(Saved workflow run)]
+    Saved --> Audit[Kafka audit step]
+    Audit --> Output[Farmer brief]
+    Audit -. Enabled .-> Topic[Kafka topic]
+    Saved -. Background retry .-> Topic
+    Topic --> Consumer[Audit consumer]
+    Consumer --> Logs[Rotating log files]
 ```
+
+Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache result and configured TTL for the selected run. The TTL is a policy value, not a countdown. **Kafka** shows the audit step’s mode. A successful publish does not confirm a file write.
 
 ### Pipeline Stages
 1. **`AI Agent 1` (`phase1_ingest/`)** — Executes 5 essential fetchers concurrently with bounded retries (zero synthetic fallbacks):
@@ -33,10 +42,24 @@ A multi-resolution, DB-first agricultural monitoring, biophysical stress diagnos
    - **Copernicus DEM (30m):** 8×8 parcel micro-topography elevation and drainage relief.
    - **ISRIC SoilGrids v2.0 (250m):** Verified clay, sand, silt, organic carbon (SOC), and pH baseline.
    - **Copernicus Sentinel-2 L2A STAC (10m):** Streams COGs warped pixel-for-pixel into **Web Mercator (`EPSG:3857`)** with cloud masking (`SCL`), computing `NDVI`, `NDWI`, `BSI`, and same-overpass True Color RGB.
-2. **DB Synchronization (`phase2_backend/delta_sync.py`, `data/db/fieldshift.db`)** — SQLite (`WAL` mode) stores all `245` Zone 1 parcels and telemetry; runs check DB timestamps and scene IDs first and only ingest missing/mismatched intervals.
+2. **DB Synchronization (`phase2_backend/delta_sync.py`, `data/db/fieldshift.db`)** — SQLite (`WAL` mode) stores all `245` Zone 1 parcels and telemetry; when Redis is enabled, Open-Meteo uses the Redis TTL instead of SQLite forecast coverage.
 3. **`AI Agent 2` (`phase2_backend/prediction_agent.py`)** — Refines missing CERES solar lag from Open-Meteo radiation, runs the trained `RandomForestClassifier` + `DecisionTreeClassifier` (`artifacts/`), extracts plain-English threshold reasons, computes 5-year anomalies, and analyzes intra-field NW/NE/SW/SE quadrants.
 4. **`Main Agent` (`phase2_backend/main_agent.py`)** — Audits all pipeline outputs/errors/outliers and cross-verifies active (`<=72h`) high-severity cyclones/floods/storms across **GDACS**, **NASA EONET v3**, and 14-day local severe weather.
-5. **`AI Agent 3` (`phase2_backend/rotation_engine.py`, `phase2_backend/ollama_advisor.py`)** — Dynamically ranks 4 Zone 1 rotations using research-backed priority selection (`save_water`, `soil_n2`, `pest_break`, `cash_income`) on the 11-district empirical scorecard and synthesizes farmer action checklists via local **Ollama (`gemma3:4b`)**.
+5. **`AI Agent 3` (`phase2_backend/rotation_engine.py`, `phase2_backend/ollama_advisor.py`)** — Dynamically ranks 4 Zone 1 rotations using research-backed priority selection (`save_water`, `soil_n2`, `pest_break`, `cash_income`) on the 11-district empirical scorecard and synthesizes farmer action checklists via Gemini, Ollama or deterministic fallback.
+6. **Kafka audit** checks for publishable runs after SQLite saves the result. With Kafka disabled the step reports standby. When enabled, the consumer writes workflow and error logs independently. See [Kafka setup](KAFKA.md).
+
+### Open-Meteo cache
+
+[Enable Redis and set the TTL](WEATHER_CACHE.md). The cache applies only to Open-Meteo. NASA and Sentinel metadata have separate in-process caches. GDACS and EONET checks remain independent.
+
+| Monitor label | Meaning |
+|---|---|
+| Redis hit | Reused the forecast without extending expiry |
+| Redis miss | Requested fresh weather from Open-Meteo |
+| Redis bypass | Redis read or write failed and the API supplied the data |
+| SQLite reuse | Redis disabled and forecast coverage sufficient |
+| Redis off | Direct API fetch with Redis disabled |
+| Cache unknown | No recorded cache result for this run |
 
 ---
 
@@ -64,7 +87,7 @@ fieldshift/
 ├── phase3_frontend/
 │   └── monitor.html            # Live n8n-style workflow canvas & EPSG:3857 spatial inspector
 ├── research/docs/              # Biophysical equations & resolution dictionary
-├── tests/                      # Automated unit, parity & integration test suite (14 tests)
+├── tests/                      # Automated unit, parity & integration test suite
 ├── ARCHITECTURE.md
 ├── pyproject.toml
 ├── requirements.txt
@@ -77,8 +100,8 @@ fieldshift/
 
 ### 1. Clone & Install Dependencies
 ```bash
-git clone https://github.com/Devansh7006/fieldshift.git
-cd fieldshift
+git clone https://github.com/Devansh7006/Field_shift.git
+cd Field_shift/fieldshift
 python -m venv .venv
 # Windows PowerShell:
 .venv\Scripts\Activate.ps1
