@@ -58,8 +58,8 @@ class Settings(BaseModel):
     """Typed runtime configuration loaded from environment variables or defaults."""
 
     env: str = _ENV_NAME
-    redis_url: str = os.getenv("FIELDSHIFT_REDIS_URL", "")
-    weather_ttl: int = int(os.getenv("FIELDSHIFT_WEATHER_TTL_SECONDS", "600"))
+    redis_url: str = os.getenv("FIELDSHIFT_REDIS_URL", "").strip().strip('"').strip("'")
+    weather_ttl: int = int((os.getenv("FIELDSHIFT_WEATHER_TTL_SECONDS") or "").strip() or "600")
     database_url: str = os.getenv(
         "DATABASE_URL",
         f"sqlite:///{(PROJECT_ROOT / 'data' / 'db' / 'fieldshift.db').as_posix()}",

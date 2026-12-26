@@ -53,29 +53,38 @@
 
 ```mermaid
 flowchart TD
-    Start --> A1[Agent 1 · Parallel ingestion]
-    A1 --> Sources[NASA POWER · DEM · SoilGrids · Sentinel-2]
-    A1 --> Weather{Open-Meteo forecast}
-    Weather -->|Redis enabled| Redis{Redis · 600 s default TTL}
-    Redis -->|Hit| DB[(Zone 1 SQLite)]
-    Redis -->|Miss or unavailable| API[Open-Meteo API]
-    Weather -->|Redis off| Coverage{SQLite coverage sufficient?}
-    Coverage -->|Yes| DB
-    Coverage -->|No| API
-    API --> DB
-    API -. Successful refresh .-> Redis
-    Sources --> DB
-    DB --> A2[Agent 2 · RF and DT prediction]
-    A2 --> A3[Agent 3 · Rotation and advice]
-    Hazards[GDACS and EONET] --> A3
-    A3 --> Main[Main Agent · Integrity audit]
-    Main --> Saved[(Saved workflow run)]
-    Saved --> Audit[Kafka audit step]
-    Audit --> Output[Farmer brief]
-    Audit -. Enabled .-> Topic[Kafka topic]
-    Saved -. Background retry .-> Topic
-    Topic --> Consumer[Audit consumer]
-    Consumer --> Logs[Rotating log files]
+    Main["Main Agent (Supervisor)<br/>Step Reports + GDACS/EONET Hazards"]
+    Start(["Start Trigger"]) --> A1["Agent 1 · Delta-Sync & Ingestion"]
+    Start -. Report .-> Main
+    A1 -. Report .-> Main
+
+    subgraph Ingest["Agent 1 Parallel Sources"]
+        direction LR
+        Sources["NASA POWER · Copernicus DEM<br/>ISRIC SoilGrids · Sentinel-2"]
+        Weather{"Open-Meteo 14d Forecast"}
+        Weather -->|Redis enabled| Redis{"Redis Cache<br/>600s default TTL"}
+        Redis -->|Hit| DB
+        Redis -->|Miss / Bypass| OM["Open-Meteo API"]
+        Weather -->|Redis off| Coverage{"SQLite 14d Coverage OK?"}
+        Coverage -->|Yes| DB
+        Coverage -->|No| OM
+        OM -->|Success + Cache Set| DB
+        OM -. Upstream fail fallback .-> Coverage
+    end
+
+    A1 --> Sources
+    A1 --> Weather
+    Sources --> DB[("Zone 1 SQLite DB<br/>245 Parcels")]
+    DB -. Report .-> Main
+    DB --> A2["Agent 2 · RF & DT Crop Stress Model"]
+    A2 -. Report .-> Main
+    A2 --> A3["Agent 3 · Rotation & AI Advice"]
+    Main -->|Verified Hazards| A3
+    A3 -. Report .-> Main
+    A3 --> Kafka["Kafka · Auditing & Logging"]
+    Kafka --> Output(["Output · Farmer Brief & Telemetry"])
+    Kafka -. "FIELDSHIFT_KAFKA=1" .-> Topic["fieldshift.workflow.completed.v1"]
+    Topic --> Consumer["Audit Consumer"] --> Logs["logs/workflow.log · errors.log · kafka.log"]
 ```
 
 Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache result and configured TTL for the selected run. The TTL is a policy value, not a countdown. **Kafka** shows the audit step’s mode. A successful publish does not confirm a file write.

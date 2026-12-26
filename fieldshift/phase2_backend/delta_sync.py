@@ -147,15 +147,8 @@ def check_and_sync_nasa_power(zone_id: str, lat: float, lon: float) -> dict[str,
     }
 
 
-def check_and_sync_live_weather(zone_id: str, lat: float, lon: float) -> dict[str, Any]:
-    """Serve 14-day live forecast from DB when fresh, else fetch Open-Meteo bridge."""
-    t0 = time.perf_counter()
-    # Forecast coverage alone cannot prove a recent fetch after Redis expiry.
-    if weather_cache.enabled():
-        result = fetch_live_weather_bridge(lat, lon, past_days=3, forecast_days=14)
-        result["sync_action"] = "redis_hit" if result["cache"] == "hit" else "delta_updated"
-        return result
-
+def _load_valid_sqlite_forecast(zone_id: str, t0: float) -> dict[str, Any] | None:
+    """Return cached 14-day SQLite forecast payload when coverage and columns are complete."""
     min_forecast_end = (date.today() + timedelta(days=12)).isoformat()
     window_start = (date.today() - timedelta(days=3)).isoformat()
 
@@ -194,6 +187,32 @@ def check_and_sync_live_weather(zone_id: str, lat: float, lon: float) -> dict[st
             "forecast_rain_total_mm": round(sum(r["rainfall_mm"] for r in records), 2),
             "records": records,
         }
+    return None
+
+
+def check_and_sync_live_weather(zone_id: str, lat: float, lon: float) -> dict[str, Any]:
+    """Serve 14-day live forecast via Redis TTL or verified SQLite coverage, else fetch Open-Meteo bridge."""
+    t0 = time.perf_counter()
+    # Forecast coverage alone cannot prove a recent fetch after Redis expiry.
+    if weather_cache.enabled():
+        try:
+            result = fetch_live_weather_bridge(lat, lon, past_days=3, forecast_days=14)
+            if result.get("status") == "ok":
+                result["sync_action"] = "redis_hit" if result["cache"] == "hit" else "delta_updated"
+                return result
+            fallback_err: Exception = RuntimeError(str(result.get("error") or "Open-Meteo unavailable"))
+        except Exception as exc:
+            fallback_err = exc
+
+        cached_db = _load_valid_sqlite_forecast(zone_id, t0)
+        if cached_db is not None:
+            cached_db["source"] = f"SQLite DB Fallback ({type(fallback_err).__name__}: {fallback_err})"
+            return cached_db
+        raise fallback_err
+
+    cached_db = _load_valid_sqlite_forecast(zone_id, t0)
+    if cached_db is not None:
+        return cached_db
 
     fresh = fetch_live_weather_bridge(lat, lon, past_days=3, forecast_days=14)
     fresh["sync_action"] = "delta_updated"

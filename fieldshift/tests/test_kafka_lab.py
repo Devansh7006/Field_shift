@@ -127,3 +127,66 @@ def test_orchestrator_places_kafka_after_agent3_and_audits(tmp_path, monkeypatch
     assert degraded["status"] == "degraded"
     assert degraded["mode"] == "kafka_unavailable"
     assert degraded["error"] == "RuntimeError"
+
+
+def test_orchestrator_finalizes_auditing_run_with_kafka_before_publish(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from phase2_backend import database, kafka_lab, kafka_worker, orchestrator as orch_mod
+    from phase2_backend.models import WorkflowRun
+
+    db_path = tmp_path / "audit_order.db"
+    tmp_engine = create_engine(f"sqlite:///{db_path}")
+    WorkflowRun.__table__.create(tmp_engine)
+    TmpSession = sessionmaker(bind=tmp_engine)
+
+    @contextmanager
+    def _tmp_session():
+        s = TmpSession()
+        try:
+            yield s
+        finally:
+            s.close()
+
+    monkeypatch.setattr(database, "engine", tmp_engine)
+    monkeypatch.setattr(orch_mod, "get_db_session", _tmp_session)
+
+    orch = orch_mod.MultiAgentOrchestrator()
+    run_id = orch._log_workflow_run(
+        farmer_id="FRM_MRT_DAURALA_01",
+        trigger_type="manual",
+        priority="normal",
+        status="auditing",
+        started_utc="2026-12-27T00:00:00+00:00",
+        duration_ms=123.4,
+        prediction=None,
+        rotations=None,
+        ai_advice=None,
+        main_audit={"overall_integrity": "VERIFIED"},
+        node_states={"agent4_ollama": {"status": "success", "latency_ms": 50.0}},
+    )
+    assert kafka_lab.completed_runs(db_path, 0) == []
+
+    captured = []
+    monkeypatch.setenv("FIELDSHIFT_KAFKA", "1")
+    monkeypatch.setattr(kafka_lab, "ensure_topic", lambda: None)
+    monkeypatch.setattr(
+        kafka_worker,
+        "forward",
+        lambda path, cp: len(captured.extend(kafka_lab.completed_runs(path, 0)) or captured),
+    )
+
+    live = orch._run_kafka_audit(
+        run_id,
+        "FRM_MRT_DAURALA_01",
+        {"overall_integrity": "VERIFIED"},
+        final_status="completed",
+    )
+    assert live["status"] == "ok"
+    assert live["published_runs"] == 1
+    assert len(captured) == 1
+    assert captured[0]["status"] == "completed"
+    assert "kafka" in captured[0]["nodes"]
+    tmp_engine.dispose()
+

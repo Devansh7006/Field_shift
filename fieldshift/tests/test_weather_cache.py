@@ -74,3 +74,55 @@ def test_redis_lifecycle(weather, monkeypatch):
     weather.side_effect = RuntimeError("upstream failure")
     with pytest.raises(RuntimeError):
         bridge.fetch_live_weather_bridge(lat, 73)
+
+
+def test_settings_handles_blank_ttl_and_quoted_redis_url():
+    import os
+    import subprocess
+    import sys
+
+    env = {
+        **os.environ,
+        "FIELDSHIFT_WEATHER_TTL_SECONDS": "",
+        "FIELDSHIFT_REDIS_URL": ' "redis://localhost:6379/0" ',
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from config.settings import settings; assert settings.weather_ttl == 600; assert settings.redis_url == 'redis://localhost:6379/0'",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_delta_sync_falls_back_to_sqlite_when_redis_and_upstream_fail(monkeypatch):
+    from phase2_backend import delta_sync
+
+    monkeypatch.setattr(delta_sync.weather_cache, "enabled", lambda: True)
+    monkeypatch.setattr(
+        delta_sync,
+        "fetch_live_weather_bridge",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("Open-Meteo timeout")),
+    )
+    monkeypatch.setattr(
+        delta_sync,
+        "_load_valid_sqlite_forecast",
+        lambda zone_id, t0: {
+            "source": "SQLite DB Verified (14d Forecast up to date)",
+            "cache": "sqlite",
+            "status": "ok",
+            "sync_action": "db_match_skip",
+            "records": [{"date": "2026-12-27"}],
+        },
+    )
+
+    res = delta_sync.check_and_sync_live_weather("FRM_MRT_DAURALA_01", 29.1, 77.7)
+    assert res["cache"] == "sqlite"
+    assert res["sync_action"] == "db_match_skip"
+    assert "SQLite DB Fallback" in res["source"]
+    assert "RuntimeError" in res["source"]

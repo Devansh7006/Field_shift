@@ -36,6 +36,7 @@
     #stageWrap {
       position: relative; width: 100vw; height: 100vh; overflow: auto;
       display: grid; place-items: center;
+      box-sizing: border-box; padding: 8px 16px 76px;
     }
     #workflow {
       position: relative; width: 1470px; height: 645px; flex-shrink: 0;
@@ -136,7 +137,7 @@
     @keyframes spin { to { transform: rotate(360deg); } }
 
     .cache-tag {
-      position: absolute; top: calc(100% + 5px); white-space: nowrap;
+      position: absolute; top: calc(100% + 3px); white-space: nowrap;
       font-size: 10px; background: #212b36; color: #9fd8ff;
       border: 1px solid #415970; border-radius: 5px; padding: 3px 7px;
     }
@@ -746,7 +747,10 @@
       tag.title = "Open-Meteo cache policy for this run. Select the node for details.";
       const mode = {kafka_live: "Live", audit_standby: "Standby",
                     kafka_unavailable: "Unavailable"}[state.kafka_mode];
-      document.getElementById("sub-kafka").textContent = mode || "Audit logging";
+      const kafkaLat = state.nodes?.kafka?.latency_ms;
+      const kafkaBase = mode || "Audit logging";
+      document.getElementById("sub-kafka").textContent =
+        kafkaLat != null ? `${kafkaBase} · ${kafkaLat} ms` : kafkaBase;
 
       if (state.llm_provider) {
         const isGemini = state.llm_provider === "gemini";

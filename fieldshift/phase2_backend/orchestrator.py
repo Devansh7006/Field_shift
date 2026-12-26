@@ -293,11 +293,12 @@ class MultiAgentOrchestrator:
 
         total_ms = round((time.perf_counter() - t_total) * 1000, 1)
         run_status = "completed" if not (main_audit or {}).get("error_nodes") else "completed_with_errors"
+        # Persist as 'auditing' first so background Kafka watcher cannot publish before the kafka node finishes.
         run_id = self._log_workflow_run(
             farmer_id=farmer_id,
             trigger_type=trigger_type,
             priority=effective_priority,
-            status=run_status,
+            status="auditing",
             started_utc=started_utc,
             duration_ms=total_ms,
             prediction=pred_res,
@@ -311,7 +312,7 @@ class MultiAgentOrchestrator:
         kafka_res = self._exec(
             "kafka",
             emit,
-            lambda: self._run_kafka_audit(run_id, farmer_id, main_audit),
+            lambda: self._run_kafka_audit(run_id, farmer_id, main_audit, final_status=run_status),
             lambda r: (
                 f"Audited Run #{run_id} -> {r.get('topic')}"
                 if r.get("mode") == "kafka_live"
@@ -322,7 +323,7 @@ class MultiAgentOrchestrator:
                 )
             ),
         )
-        self._update_logged_nodes(run_id, node_results)
+        self._update_logged_nodes(run_id, node_results, final_status=run_status)
 
         return {
             "run_id": run_id,
@@ -522,11 +523,37 @@ class MultiAgentOrchestrator:
             "prior_workflow_runs": total_runs,
         }
 
+    def _prepare_run_for_kafka_publish(self, run_id: int, final_status: str, topic: str) -> None:
+        """Finalize auditing run status and include the kafka node before publishing."""
+        if run_id <= 0:
+            return
+        with get_db_session() as db:
+            run = db.get(WorkflowRun, run_id)
+            if run is not None and run.status == "auditing":
+                states = json.loads(run.node_states_json or "{}")
+                if "kafka" not in states:
+                    states["kafka"] = {
+                        "status": "success",
+                        "message": f"Auditing Run #{run_id} -> {topic}",
+                        "output": {
+                            "agent": "Kafka — Auditing & Logging",
+                            "role": "Auditing & Logging",
+                            "status": "ok",
+                            "mode": "kafka_live",
+                            "topic": topic,
+                            "run_id": run_id,
+                        },
+                    }
+                    run.node_states_json = json.dumps(states)
+                run.status = final_status
+                db.commit()
+
     def _run_kafka_audit(
         self,
         run_id: int,
         farmer_id: str,
         main_audit: dict[str, Any] | None,
+        final_status: str = "completed",
     ) -> dict[str, Any]:
         """Step 8: Stream audited workflow summary to Kafka when FIELDSHIFT_KAFKA=1."""
         t0 = time.perf_counter()
@@ -557,6 +584,7 @@ class MultiAgentOrchestrator:
             db_path = Path(engine.url.database).resolve()
             checkpoint = db_path.with_name(db_path.name + ".kafka-offset")
             ensure_topic()
+            self._prepare_run_for_kafka_publish(run_id, final_status, topic)
             published_count = forward(db_path, checkpoint)
             return {
                 "agent": "Kafka — Auditing & Logging",
@@ -589,7 +617,12 @@ class MultiAgentOrchestrator:
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
             }
 
-    def _update_logged_nodes(self, run_id: int, node_states: dict[str, Any]) -> None:
+    def _update_logged_nodes(
+        self,
+        run_id: int,
+        node_states: dict[str, Any],
+        final_status: str | None = None,
+    ) -> None:
         if run_id <= 0 or "kafka" not in node_states:
             return
         compact_nodes = {}
@@ -602,6 +635,8 @@ class MultiAgentOrchestrator:
             run = db.get(WorkflowRun, run_id)
             if run is not None:
                 run.node_states_json = json.dumps(compact_nodes)
+                if final_status is not None:
+                    run.status = final_status
                 db.commit()
 
     def _log_workflow_run(

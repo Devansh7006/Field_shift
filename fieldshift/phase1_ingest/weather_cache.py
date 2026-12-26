@@ -2,6 +2,7 @@
 import json
 import logging
 import threading
+import zlib
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
@@ -20,7 +21,7 @@ def enabled():
 
 @lru_cache(maxsize=1)
 def client(url):
-    return redis.Redis.from_url(url, socket_connect_timeout=0.3, socket_timeout=0.3)
+    return redis.Redis.from_url(url, socket_connect_timeout=1.0, socket_timeout=1.0)
 
 
 def forecast(params, fetch, normalize):
@@ -31,7 +32,7 @@ def forecast(params, fetch, normalize):
     key = (f"fieldshift:openmeteo:v1:{settings.weather_ttl}:{day}:{params['latitude']}:{params['longitude']}:"
            f"{params['past_days']}:{params['forecast_days']}")
     ttl = settings.weather_ttl
-    with _locks[hash(key) % len(_locks)]:
+    with _locks[zlib.crc32(key.encode("utf-8")) % len(_locks)]:
         try:
             store = client(settings.redis_url)
             with store.pipeline() as pipe:
@@ -47,6 +48,10 @@ def forecast(params, fetch, normalize):
                     return cached, "hit"
             except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError):
                 _log.warning("Ignoring malformed cached forecast")
+                try:
+                    store.delete(key)
+                except (redis.RedisError, OSError):
+                    pass
 
         daily = fetch()
         result = normalize(daily)
