@@ -116,7 +116,7 @@ Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache
 | **Backend API** | Python 3.11+, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2, SQLite (`WAL`) |
 | **ML & Geospatial** | `scikit-learn==1.9.0`, `joblib`, `pandas`, `numpy`, `scipy`, `rasterio`, `Pillow`, `pystac-client` |
 | **External Data & LLM** | NASA POWER, Open-Meteo, Copernicus Sentinel-2 (Element84 STAC), Copernicus DEM, ISRIC SoilGrids, Esri Imagery, GDACS, NASA EONET v3, Google Gemini / Ollama |
-| **Weather cache** | [Redis and Open-Meteo TTL](fieldshift/WEATHER_CACHE.md) · [Backend monitor](fieldshift/README.md) |
+| **Caching & TTL** | Redis + SQLite fallback/reuse across Agent 1 fetchers (`600s` Open-Meteo forecast, `900s` NASA POWER / Sentinel-2 STAC cells, `86400s` Redis / static SQLite for DEM & SoilGrids) · [Cache guide](fieldshift/WEATHER_CACHE.md) |
 | **Auditing & Logging** | Apache Kafka (`3.9.1`, `confluent-kafka`), `TimedRotatingFileHandler` (`workflow.log`, `errors.log`, `kafka.log`) |
 | **Hosting** | Vercel (Frontend + `/api/*` Proxy Rewrite), Railway (FastAPI Backend) |
 

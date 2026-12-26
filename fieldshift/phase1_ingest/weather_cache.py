@@ -62,3 +62,42 @@ def forecast(params, fetch, normalize):
                 _log.warning("Could not cache Open-Meteo response")
                 return result, "bypass"
         return result, "miss"
+
+
+def cached_json(namespace, key_parts, ttl, fetch_fn, is_valid=None):
+    """Shared Redis JSON cache with per-key lock and explicit TTL; returns (payload, state)."""
+    if not enabled() or ttl <= 0:
+        return fetch_fn(), "disabled"
+
+    validator = is_valid or (lambda v: isinstance(v, dict) and v.get("status") != "error")
+    joined = ":".join(str(p) for p in key_parts)
+    key = f"fieldshift:{namespace}:{ttl}:{joined}"
+    with _locks[zlib.crc32(key.encode("utf-8")) % len(_locks)]:
+        try:
+            store = client(settings.redis_url)
+            with store.pipeline() as pipe:
+                data, remaining = pipe.get(key).ttl(key).execute()
+        except (redis.RedisError, ValueError, OSError):
+            _log.warning("Redis unavailable for %s, fetching directly", namespace)
+            return fetch_fn(), "bypass"
+
+        if data and 0 <= remaining <= ttl:
+            try:
+                loaded = json.loads(data)
+                if validator(loaded):
+                    return loaded, "hit"
+            except (ValueError, TypeError, KeyError):
+                _log.warning("Ignoring malformed Redis entry for %s", namespace)
+                try:
+                    store.delete(key)
+                except (redis.RedisError, OSError):
+                    pass
+
+        fresh = fetch_fn()
+        if validator(fresh):
+            try:
+                store.set(key, json.dumps(fresh, allow_nan=False), ex=ttl)
+            except (redis.RedisError, ValueError, OSError):
+                _log.warning("Could not persist Redis entry for %s", namespace)
+                return fresh, "bypass"
+        return fresh, "miss"

@@ -137,11 +137,12 @@
     @keyframes spin { to { transform: rotate(360deg); } }
 
     .cache-tag {
-      position: absolute; top: calc(100% + 3px); white-space: nowrap;
-      font-size: 10px; background: #212b36; color: #9fd8ff;
-      border: 1px solid #415970; border-radius: 5px; padding: 3px 7px;
+      position: absolute; top: calc(100% + 2px); white-space: nowrap;
+      font-size: 9px; background: #212b36; color: #9fd8ff;
+      border: 1px solid #415970; border-radius: 4px; padding: 1px 5px;
     }
     .cache-tag[data-result="hit"] { background: #13382c; color: #86efac; border-color: #287754; }
+    .cache-tag[data-result="memory"] { background: #1d2842; color: #93c5fd; border-color: #3b5998; }
     .cache-tag[data-result="bypass"] { background: #382811; color: #fcd34d; border-color: #8c672a; }
     .lbl-wrap { margin-top: 7px; text-align: center; max-width: 145px; }
     .lbl-title { font-size: 12px; font-weight: 600; color: #f4f4f5; line-height: 1.25; }
@@ -309,7 +310,7 @@
       </div>
 
       <!-- 5 Circular URL Fetchers -->
-      <div class="n8n-node" data-id="nasa_power" style="left: 72px; top: 382px;">
+      <div class="n8n-node" data-id="nasa_power" style="left: 72px; top: 364px;">
         <div class="sub-top-tag">URL Fetcher</div>
         <div class="box shape-circle">
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg>
@@ -319,9 +320,10 @@
           <div class="lbl-title">NASA POWER</div>
           <div class="lbl-sub" id="sub-nasa_power">Climate/Wetness</div>
         </div>
+        <span class="cache-tag" id="cache-nasa_power">SQLite · 900s cell</span>
       </div>
 
-      <div class="n8n-node" data-id="live_weather" style="left: 162px; top: 474px;">
+      <div class="n8n-node" data-id="live_weather" style="left: 162px; top: 492px;">
         <div class="sub-top-tag">URL Fetcher</div>
         <div class="box shape-circle">
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg>
@@ -334,7 +336,7 @@
         <span class="cache-tag" id="weather-cache">Redis · —</span>
       </div>
 
-      <div class="n8n-node" data-id="dem_terrain" style="left: 252px; top: 382px;">
+      <div class="n8n-node" data-id="dem_terrain" style="left: 252px; top: 364px;">
         <div class="sub-top-tag">URL Fetcher</div>
         <div class="box shape-circle">
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg>
@@ -344,9 +346,10 @@
           <div class="lbl-title">Copernicus DEM</div>
           <div class="lbl-sub" id="sub-dem_terrain">30m Relief</div>
         </div>
+        <span class="cache-tag" id="cache-dem_terrain">SQLite · Static</span>
       </div>
 
-      <div class="n8n-node" data-id="soilgrids" style="left: 342px; top: 474px;">
+      <div class="n8n-node" data-id="soilgrids" style="left: 342px; top: 492px;">
         <div class="sub-top-tag">URL Fetcher</div>
         <div class="box shape-circle">
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#818cf8" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg>
@@ -356,9 +359,10 @@
           <div class="lbl-title">ISRIC SoilGrids</div>
           <div class="lbl-sub" id="sub-soilgrids">250m Real Soil</div>
         </div>
+        <span class="cache-tag" id="cache-soilgrids">SQLite · Static</span>
       </div>
 
-      <div class="n8n-node" data-id="sentinel2" style="left: 432px; top: 382px;">
+      <div class="n8n-node" data-id="sentinel2" style="left: 432px; top: 364px;">
         <div class="sub-top-tag">URL Fetcher</div>
         <div class="box shape-circle">
           <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18"/></svg>
@@ -368,6 +372,7 @@
           <div class="lbl-title">Sentinel-2 10m</div>
           <div class="lbl-sub" id="sub-sentinel2">EPSG:3857 Grids</div>
         </div>
+        <span class="cache-tag" id="cache-sentinel2">SQLite · 900s STAC</span>
       </div>
 
       <!-- 3. DB (Full Zone 1 Store & New-Data Compare) -->
@@ -736,15 +741,49 @@
       });
 
       const cache = state.weather_cache || {};
+      const fetcherCaches = state.fetcher_caches || {};
+      const labels = {
+        hit: "Redis hit", miss: "Redis miss", bypass: "Redis bypass",
+        sqlite: "SQLite reuse", memory: "Memory cache", disabled: "Redis off"
+      };
       const tag = document.getElementById("weather-cache");
       const historic = state.nodes.live_weather?.has_output && !cache.result;
       const ttl = historic ? null : cache.result ? cache.run_ttl_seconds : cache.ttl_seconds;
-      const label = {hit: "Redis hit", miss: "Redis miss", bypass: "Redis bypass",
-                     sqlite: "SQLite reuse", disabled: "Redis off"}[cache.result];
+      const label = labels[cache.result];
       tag.dataset.result = cache.result || "";
       tag.textContent = historic ? "Cache unknown" : (label || (cache.enabled ? "Redis" : "Redis off")) +
         (ttl ? ` · TTL ${ttl}s` : "");
       tag.title = "Open-Meteo cache policy for this run. Select the node for details.";
+
+      const defaultCacheLabels = {
+        nasa_power: "SQLite · 900s cell",
+        dem_terrain: "SQLite · Static",
+        soilgrids: "SQLite · Static",
+        sentinel2: "SQLite · 900s STAC"
+      };
+      const shortLabels = {
+        hit: "Redis hit", miss: "Redis miss", bypass: "Redis bypass",
+        sqlite: "SQLite", memory: "Memory", disabled: "Live fetch"
+      };
+      Object.entries(defaultCacheLabels).forEach(([nid, fallbackTxt]) => {
+        const el = document.getElementById(`cache-${nid}`);
+        if (!el) return;
+        const fc = fetcherCaches[nid] || {};
+        const fcHistoric = state.nodes[nid]?.has_output && !fc.result;
+        if (fcHistoric) {
+          el.dataset.result = "sqlite";
+          el.textContent = "SQLite";
+        } else if (fc.result) {
+          const base = shortLabels[fc.result] || fc.result;
+          const staticTag = (nid === "dem_terrain" || nid === "soilgrids") && fc.result === "sqlite" ? " · Static" : "";
+          el.dataset.result = fc.result;
+          el.textContent = base + staticTag + (fc.ttl_seconds ? ` · TTL ${fc.ttl_seconds}s` : "");
+        } else {
+          el.dataset.result = "";
+          el.textContent = fallbackTxt;
+        }
+        el.title = "Click node to inspect cache layer and TTL policy.";
+      });
       const mode = {kafka_live: "Live", audit_standby: "Standby",
                     kafka_unavailable: "Unavailable"}[state.kafka_mode];
       const kafkaLat = state.nodes?.kafka?.latency_ms;
@@ -1014,19 +1053,21 @@
           <p><strong>Rotation Plan:</strong> ${esc(a.rotation_rationale || "")}</p>
           ${chk.length ? `<p><strong>Immediate Checklist:</strong></p><ul>${chk.map(c => `<li>${esc(c)}</li>`).join("")}</ul>` : ""}
         </div>`;
-      } else if (apiId === "live_weather" && out) {
+      } else if (["live_weather", "nasa_power", "dem_terrain", "soilgrids", "sentinel2"].includes(apiId) && out) {
         const detail = {
-          hit: "Redis supplied the forecast. Reading it does not extend its lifetime.",
-          miss: "No usable Redis entry. Fieldshift requested a fresh forecast.",
-          bypass: "Redis read or write failed. Fieldshift used Open-Meteo directly.",
-          sqlite: "Redis was off. SQLite already covered the forecast window.",
-          disabled: "Redis was off. Fieldshift fetched the forecast directly."
+          hit: "Redis supplied the cached payload without extending its expiry.",
+          miss: "No usable Redis entry; fetched fresh and stored with TTL.",
+          bypass: "Redis read or write failed; fetched directly from upstream.",
+          sqlite: "Verified SQLite persistence covered this parcel window.",
+          memory: "In-process 15-minute spatial cell cache reused across nearby parcels.",
+          disabled: "Redis cache disabled; served directly from upstream."
         }[out.cache];
         dVisual.style.display = "block";
         dVisual.innerHTML = `<div class="ai-text">
-          <p><strong>Forecast source</strong> · ${esc(out.source || "Unknown")}</p>
-          <p>${esc(detail || "No cache information recorded for this run.")}</p>
+          <p><strong>Data source</strong> · ${esc(out.source || "Unknown")}</p>
+          <p>${esc(detail || (out.sync_action ? `Sync action: ${out.sync_action}` : "Cached in Zone 1 SQLite."))}</p>
           ${out.cache_ttl_seconds ? `<p>Configured TTL · ${esc(out.cache_ttl_seconds)} seconds</p>` : ""}
+          ${out.stac_cache ? `<p>STAC metadata cache · ${esc(out.stac_cache)}</p>` : ""}
         </div>`;
       } else if (apiId === "kafka" && out) {
         dVisual.style.display = "block";

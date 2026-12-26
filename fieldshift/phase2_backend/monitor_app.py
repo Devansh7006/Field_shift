@@ -181,6 +181,15 @@ class _WorkflowState:
                     "result": (self.nodes["live_weather"]["output"] or {}).get("cache"),
                     "run_ttl_seconds": (self.nodes["live_weather"]["output"] or {}).get("cache_ttl_seconds"),
                 },
+                "fetcher_caches": {
+                    nid: {
+                        "result": (self.nodes[nid]["output"] or {}).get("cache"),
+                        "ttl_seconds": (self.nodes[nid]["output"] or {}).get("cache_ttl_seconds"),
+                        "sync_action": (self.nodes[nid]["output"] or {}).get("sync_action"),
+                        "has_output": self.nodes[nid]["output"] is not None,
+                    }
+                    for nid in ("nasa_power", "live_weather", "dem_terrain", "soilgrids", "sentinel2")
+                },
                 "kafka_mode": (self.nodes["kafka"]["output"] or {}).get("mode"),
                 "nodes": compact_nodes,
                 "logs": self.logs[-35:],

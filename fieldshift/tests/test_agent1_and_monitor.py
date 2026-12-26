@@ -62,6 +62,10 @@ def test_workflow_cache_and_audit_metadata(monkeypatch):
     assert response.json()["weather_cache"] == {
         "enabled": True, "ttl_seconds": 300, "result": "hit", "run_ttl_seconds": 600
     }
+    fetcher_caches = response.json()["fetcher_caches"]
+    assert set(fetcher_caches.keys()) == {"nasa_power", "live_weather", "dem_terrain", "soilgrids", "sentinel2"}
+    assert fetcher_caches["live_weather"]["result"] == "hit"
+    assert fetcher_caches["live_weather"]["ttl_seconds"] == 600
     assert response.json()["kafka_mode"] == "audit_standby"
     monkeypatch.setattr(monitor.settings, "redis_url", "")
     assert client.get("/api/workflow/status").json()["weather_cache"]["ttl_seconds"] is None

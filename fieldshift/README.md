@@ -57,18 +57,26 @@ Open **Open-Meteo** in the backend monitor to inspect the forecast source, cache
 5. **`AI Agent 3` (`phase2_backend/rotation_engine.py`, `phase2_backend/ollama_advisor.py`)** — Dynamically ranks 4 Zone 1 rotations using research-backed priority selection (`save_water`, `soil_n2`, `pest_break`, `cash_income`) on the 11-district empirical scorecard and synthesizes farmer action checklists via Gemini, Ollama or deterministic fallback.
 6. **Kafka audit** checks for publishable runs after SQLite saves the result. With Kafka disabled the step reports standby. When enabled, the consumer writes workflow and error logs independently. See [Kafka setup](KAFKA.md).
 
-### Open-Meteo cache
+### Agent 1 Caching & TTL Policy
 
-[Enable Redis and set the TTL](WEATHER_CACHE.md). The cache applies only to Open-Meteo. NASA and Sentinel metadata have separate in-process caches. GDACS and EONET checks remain independent.
+All 5 Agent 1 fetchers use multi-layer caching matched to how quickly their data updates ([Cache & Redis setup](WEATHER_CACHE.md)). When `FIELDSHIFT_REDIS_URL` is configured, shared Redis caches sit in front of upstream APIs; otherwise, verified SQLite tables and in-process spatial cell caches serve the run. `GDACS / EONET` alerts remain uncached so severe weather stays current.
+
+| Fetcher | Cache Layers | Default TTL |
+|---|---|---|
+| **Open-Meteo** | Redis (`FIELDSHIFT_WEATHER_TTL_SECONDS`) + SQLite 14d fallback | `600s` (10 min) |
+| **NASA POWER** | SQLite delta rows + Redis / 0.25° cell cache (`FIELDSHIFT_CELL_TTL_SECONDS`) | `900s` (15 min) |
+| **Sentinel-2 10m** | SQLite raster + Redis / 0.1° STAC check (`FIELDSHIFT_CELL_TTL_SECONDS`) | `900s` (15 min) |
+| **Copernicus DEM** | Permanent SQLite + Redis region cache (`FIELDSHIFT_STATIC_TTL_SECONDS`) | `86400s` (24 hr in Redis) / Static in SQLite |
+| **ISRIC SoilGrids** | Permanent SQLite + Redis point cache (`FIELDSHIFT_STATIC_TTL_SECONDS`) | `86400s` (24 hr in Redis) / Static in SQLite |
 
 | Monitor label | Meaning |
 |---|---|
-| Redis hit | Reused the forecast without extending expiry |
-| Redis miss | Requested fresh weather from Open-Meteo |
-| Redis bypass | Redis read or write failed and the API supplied the data |
-| SQLite reuse | Redis disabled and forecast coverage sufficient |
-| Redis off | Direct API fetch with Redis disabled |
-| Cache unknown | No recorded cache result for this run |
+| `Redis hit` | Reused Redis payload without extending expiry |
+| `Redis miss` | Requested fresh payload and stored it with TTL |
+| `Redis bypass` | Redis read or write failed; fetched upstream directly |
+| `Memory cache` | Reused in-process 900s spatial cell cache (Redis disabled) |
+| `SQLite reuse` | Verified SQLite rows/rasters already covered the parcel |
+| `Redis off` / `Live fetch` | Direct API fetch with Redis disabled |
 
 ---
 

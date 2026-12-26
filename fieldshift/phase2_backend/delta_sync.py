@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from config.settings import settings
@@ -27,7 +27,7 @@ from phase2_backend.models import DailyTelemetry, FarmParcel, ParcelHeatmap
 _CACHE_LOCK = threading.Lock()
 _NASA_CELL_CACHE: dict[tuple[float, float], tuple[float, dict[str, Any]]] = {}
 _STAC_CELL_CACHE: dict[tuple[float, float], tuple[float, dict[str, Any] | None]] = {}
-CELL_TTL_SECONDS = 900.0  # 15-min shared cache across neighboring zones in the same NASA/STAC cell
+CELL_TTL_SECONDS = float(settings.cell_cache_ttl)  # Default 900s shared cache across neighboring zones in the same cell
 
 
 def _db_row_to_dict(r: DailyTelemetry) -> dict[str, Any]:
@@ -91,6 +91,8 @@ def check_and_sync_nasa_power(zone_id: str, lat: float, lon: float) -> dict[str,
             "source": "SQLite DB Verified (NASA POWER up to date)",
             "status": "ok",
             "sync_action": "db_match_skip",
+            "cache": "sqlite",
+            "cache_ttl_seconds": None,
             "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
             "missing_days_added": 0,
             "mismatches_reconciled": 0,
@@ -105,20 +107,33 @@ def check_and_sync_nasa_power(zone_id: str, lat: float, lon: float) -> dict[str,
 
     cell_key = (round(lat * 4.0) / 4.0, round(lon * 4.0) / 4.0)
     fresh: dict[str, Any] | None = None
-    with _CACHE_LOCK:
-        cached = _NASA_CELL_CACHE.get(cell_key)
-        if cached and (time.monotonic() - cached[0]) < CELL_TTL_SECONDS:
-            cached_dates = [r["date"] for r in cached[1].get("records", [])]
-            if cached_dates and min(cached_dates) <= needed[0]:
-                fresh = cached[1]
-
-    if fresh is None:
-        fresh = fetch_nasa_power_daily(lat, lon, start_date=delta_start, end_date=delta_end)
+    cache_state = "disabled"
+    cache_ttl = settings.cell_cache_ttl
+    if weather_cache.enabled() and cache_ttl > 0:
+        day = datetime.now(timezone(timedelta(hours=5, minutes=30))).date().isoformat()
+        fresh, cache_state = weather_cache.cached_json(
+            "nasacell:v1",
+            (day, cell_key[0], cell_key[1], delta_start.isoformat(), delta_end.isoformat()),
+            cache_ttl,
+            lambda: fetch_nasa_power_daily(lat, lon, start_date=delta_start, end_date=delta_end),
+        )
+    else:
         with _CACHE_LOCK:
-            existing_c = _NASA_CELL_CACHE.get(cell_key)
-            existing_recs = existing_c[1].get("records", []) if existing_c else []
-            if len(fresh.get("records", [])) >= len(existing_recs):
-                _NASA_CELL_CACHE[cell_key] = (time.monotonic(), fresh)
+            cached = _NASA_CELL_CACHE.get(cell_key)
+            if cached and (time.monotonic() - cached[0]) < float(cache_ttl):
+                cached_dates = [r["date"] for r in cached[1].get("records", [])]
+                if cached_dates and min(cached_dates) <= needed[0]:
+                    fresh = cached[1]
+                    cache_state = "memory"
+
+        if fresh is None:
+            fresh = fetch_nasa_power_daily(lat, lon, start_date=delta_start, end_date=delta_end)
+            with _CACHE_LOCK:
+                existing_c = _NASA_CELL_CACHE.get(cell_key)
+                existing_recs = existing_c[1].get("records", []) if existing_c else []
+                if len(fresh.get("records", [])) >= len(existing_recs):
+                    _NASA_CELL_CACHE[cell_key] = (time.monotonic(), fresh)
+                    cache_state = "memory"
 
     fresh_records = fresh.get("records", [])
     merged_map = {d: _db_row_to_dict(r) for d, r in by_date.items()}
@@ -138,6 +153,8 @@ def check_and_sync_nasa_power(zone_id: str, lat: float, lon: float) -> dict[str,
         "source": fresh.get("source", "NASA POWER (AG / MERRA-2)"),
         "status": "ok" if all_records else "error",
         "sync_action": "delta_updated" if fresh_records else "db_match_skip",
+        "cache": cache_state,
+        "cache_ttl_seconds": cache_ttl,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
         "missing_days_added": sum(1 for r in fresh_records if r["date"] not in by_date),
         "mismatches_reconciled": reconciled,
@@ -221,7 +238,7 @@ def check_and_sync_live_weather(zone_id: str, lat: float, lon: float) -> dict[st
 
 
 def check_and_sync_dem(zone_id: str, bbox: list[float]) -> dict[str, Any]:
-    """Load real DEM elevation grid from DB heatmap cache if present, else fetch Copernicus DEM."""
+    """Load real DEM elevation grid from DB heatmap cache or Redis, else fetch Copernicus DEM."""
     t0 = time.perf_counter()
     with get_db_session() as db:
         hm = (
@@ -234,17 +251,33 @@ def check_and_sync_dem(zone_id: str, bbox: list[float]) -> dict[str, Any]:
             dem = json.loads(hm.elevation_json)
             if dem.get("status") == "ok" and dem.get("elevation_grid"):
                 dem["sync_action"] = "db_match_skip"
+                dem["cache"] = "sqlite"
+                dem["cache_ttl_seconds"] = None
                 dem["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
                 return dem
 
-    dem = fetch_dem_elevation_grid(bbox, grid_size=8)
-    dem["sync_action"] = "fetched_new"
+    dem_ttl = settings.static_cache_ttl
+    if weather_cache.enabled() and dem_ttl > 0:
+        dem, cache_state = weather_cache.cached_json(
+            "dem:v1",
+            tuple(round(c, 3) for c in bbox),
+            dem_ttl,
+            lambda: fetch_dem_elevation_grid(bbox, grid_size=8),
+        )
+        dem = dict(dem)
+        dem["cache"] = cache_state
+        dem["cache_ttl_seconds"] = dem_ttl
+    else:
+        dem = fetch_dem_elevation_grid(bbox, grid_size=8)
+        dem["cache"] = "disabled"
+        dem["cache_ttl_seconds"] = None
+    dem["sync_action"] = "redis_hit" if dem.get("cache") == "hit" else "fetched_new"
     dem["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return dem
 
 
 def check_and_sync_soil(zone_id: str, lat: float, lon: float, soil_texture: str) -> dict[str, Any]:
-    """Load ONLY verified ISRIC SoilGrids v2.0 profile from DB, else fetch live."""
+    """Load verified ISRIC SoilGrids v2.0 profile from DB or Redis, else fetch live."""
     t0 = time.perf_counter()
     with get_db_session() as db:
         parcel = db.get(FarmParcel, zone_id)
@@ -256,17 +289,33 @@ def check_and_sync_soil(zone_id: str, lat: float, lon: float, soil_texture: str)
                 and soil.get("surface_0_5cm")
             ):
                 soil["sync_action"] = "db_match_skip"
+                soil["cache"] = "sqlite"
+                soil["cache_ttl_seconds"] = None
                 soil["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
                 return soil
 
-    soil = fetch_soilgrids_profile(lat, lon, soil_texture_hint=soil_texture)
-    soil["sync_action"] = "fetched_new"
+    soil_ttl = settings.static_cache_ttl
+    if weather_cache.enabled() and soil_ttl > 0:
+        soil, cache_state = weather_cache.cached_json(
+            "soil:v1",
+            (round(lat, 3), round(lon, 3), soil_texture),
+            soil_ttl,
+            lambda: fetch_soilgrids_profile(lat, lon, soil_texture_hint=soil_texture),
+        )
+        soil = dict(soil)
+        soil["cache"] = cache_state
+        soil["cache_ttl_seconds"] = soil_ttl
+    else:
+        soil = fetch_soilgrids_profile(lat, lon, soil_texture_hint=soil_texture)
+        soil["cache"] = "disabled"
+        soil["cache_ttl_seconds"] = None
+    soil["sync_action"] = "redis_hit" if soil.get("cache") == "hit" else "fetched_new"
     soil["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return soil
 
 
 def check_and_sync_sentinel2(zone_id: str, bbox: list[float]) -> dict[str, Any]:
-    """Compare newest STAC scene_id (cached 15m per region) & EPSG:3857 version against DB."""
+    """Compare newest STAC scene_id (cached 900s in Redis/memory per region) & EPSG:3857 version against DB."""
     t0 = time.perf_counter()
     with get_db_session() as db:
         hm = (
@@ -277,21 +326,40 @@ def check_and_sync_sentinel2(zone_id: str, bbox: list[float]) -> dict[str, Any]:
         )
 
     stac_key = (round(bbox[0] * 10.0) / 10.0, round(bbox[1] * 10.0) / 10.0)
+    stac_ttl = settings.cell_cache_ttl
     latest_meta: dict[str, Any] | None = None
-    stac_cache_hit = False
-    with _CACHE_LOCK:
-        sc = _STAC_CELL_CACHE.get(stac_key)
-        if sc and (time.monotonic() - sc[0]) < CELL_TTL_SECONDS:
-            latest_meta = sc[1]
-            stac_cache_hit = True
+    stac_cache_state = "disabled"
 
-    if not stac_cache_hit:
+    if weather_cache.enabled() and stac_ttl > 0:
         try:
-            latest_meta = check_latest_sentinel2_scene_meta(bbox)
-            with _CACHE_LOCK:
-                _STAC_CELL_CACHE[stac_key] = (time.monotonic(), latest_meta)
+            wrapped, stac_cache_state = weather_cache.cached_json(
+                "stacmeta:v1",
+                stac_key,
+                stac_ttl,
+                lambda: {"scene": check_latest_sentinel2_scene_meta(bbox)},
+                is_valid=lambda v: isinstance(v, dict) and "scene" in v,
+            )
+            latest_meta = wrapped.get("scene")
         except Exception:
             latest_meta = None
+            stac_cache_state = "bypass"
+    else:
+        stac_cache_hit = False
+        with _CACHE_LOCK:
+            sc = _STAC_CELL_CACHE.get(stac_key)
+            if sc and (time.monotonic() - sc[0]) < float(stac_ttl):
+                latest_meta = sc[1]
+                stac_cache_hit = True
+                stac_cache_state = "memory"
+
+        if not stac_cache_hit:
+            try:
+                latest_meta = check_latest_sentinel2_scene_meta(bbox)
+                with _CACHE_LOCK:
+                    _STAC_CELL_CACHE[stac_key] = (time.monotonic(), latest_meta)
+                    stac_cache_state = "memory"
+            except Exception:
+                latest_meta = None
 
     if hm is not None:
         summary = json.loads(hm.summary_json)
@@ -301,6 +369,9 @@ def check_and_sync_sentinel2(zone_id: str, bbox: list[float]) -> dict[str, Any]:
                 "source": "SQLite DB Verified (EPSG:3857 Sentinel-2 current)",
                 "status": "ok",
                 "sync_action": "db_match_no_new_pass",
+                "cache": "sqlite",
+                "stac_cache": stac_cache_state,
+                "cache_ttl_seconds": stac_ttl,
                 "projection": "EPSG:3857",
                 "reproj_version": REPROJ_VERSION,
                 "cached": True,
@@ -315,6 +386,8 @@ def check_and_sync_sentinel2(zone_id: str, bbox: list[float]) -> dict[str, Any]:
     try:
         fresh = fetch_sentinel2_parcel_grid(bbox)
         fresh["sync_action"] = "new_pass_ingested" if hm else "initial_pass_ingested"
+        fresh["cache"] = stac_cache_state
+        fresh["cache_ttl_seconds"] = stac_ttl
         fresh["latency_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return fresh
     except Exception:
@@ -325,6 +398,9 @@ def check_and_sync_sentinel2(zone_id: str, bbox: list[float]) -> dict[str, Any]:
                     "source": "SQLite DB Verified (EPSG:3857 Sentinel-2 cached fallback)",
                     "status": "ok",
                     "sync_action": "db_fallback_stac_unreachable",
+                    "cache": "sqlite",
+                    "stac_cache": stac_cache_state,
+                    "cache_ttl_seconds": stac_ttl,
                     "projection": "EPSG:3857",
                     "reproj_version": REPROJ_VERSION,
                     "cached": True,

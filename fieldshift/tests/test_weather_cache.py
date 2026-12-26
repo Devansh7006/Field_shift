@@ -126,3 +126,34 @@ def test_delta_sync_falls_back_to_sqlite_when_redis_and_upstream_fail(monkeypatc
     assert res["sync_action"] == "db_match_skip"
     assert "SQLite DB Fallback" in res["source"]
     assert "RuntimeError" in res["source"]
+
+
+def test_cached_json_hit_malformed_and_bypass(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    import redis as redis_mod
+
+    monkeypatch.setattr(cache.settings, "redis_url", "redis://127.0.0.1:6379/15")
+    monkeypatch.setattr(cache.settings, "weather_ttl", 600)
+
+    store = Mock()
+    monkeypatch.setattr(cache, "client", lambda url: store)
+
+    # 1. Valid hit
+    pipe = Mock()
+    store.pipeline.return_value = nullcontext(pipe)
+    pipe.get.return_value.ttl.return_value.execute.return_value = [b'{"status": "ok", "v": 1}', 500]
+    val, st = cache.cached_json("dem:v1", (29.1, 77.7), 86400, lambda: {"status": "ok", "v": 2})
+    assert st == "hit" and val["v"] == 1
+
+    # 2. Malformed JSON deleted then stored cleanly on miss
+    pipe.get.return_value.ttl.return_value.execute.return_value = [b"{bad", 500]
+    val2, st2 = cache.cached_json("dem:v1", (29.1, 77.7), 86400, lambda: {"status": "ok", "v": 3})
+    store.delete.assert_called_once()
+    store.set.assert_called_once()
+    assert st2 == "miss" and val2["v"] == 3
+
+    # 3. Redis connection error falls back cleanly with bypass
+    store.pipeline.side_effect = redis_mod.ConnectionError("down")
+    val3, st3 = cache.cached_json("soil:v1", (29.1, 77.7), 86400, lambda: {"status": "ok", "v": 4})
+    assert st3 == "bypass" and val3["v"] == 4

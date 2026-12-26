@@ -60,6 +60,8 @@ class Settings(BaseModel):
     env: str = _ENV_NAME
     redis_url: str = os.getenv("FIELDSHIFT_REDIS_URL", "").strip().strip('"').strip("'")
     weather_ttl: int = int((os.getenv("FIELDSHIFT_WEATHER_TTL_SECONDS") or "").strip() or "600")
+    cell_cache_ttl: int = int((os.getenv("FIELDSHIFT_CELL_TTL_SECONDS") or "").strip() or "900")
+    static_cache_ttl: int = int((os.getenv("FIELDSHIFT_STATIC_TTL_SECONDS") or "").strip() or "86400")
     database_url: str = os.getenv(
         "DATABASE_URL",
         f"sqlite:///{(PROJECT_ROOT / 'data' / 'db' / 'fieldshift.db').as_posix()}",
